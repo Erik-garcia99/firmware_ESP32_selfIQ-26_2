@@ -255,7 +255,7 @@ int main(void){
     assert(calibration_store_status_body(ROI,tiny,sizeof(tiny))==ESP_ERR_INVALID_SIZE);
     assert(tiny[0]=='\0');
     configured.config_version=8;
-    assert(calibration_store_get_active(ROI,&p)==ESP_ERR_INVALID_STATE);
+    assert(calibration_store_get_active(ROI,&p)==ESP_ERR_NVS_NOT_FOUND);
     assert(calibration_store_status_body(ROI,body,sizeof(body))==ESP_OK);
     assert(calibration_store_cancel(ROI,CAL1)==ESP_OK); /* limpiar borrador obsoleto */
     /* Referencia local del kernel, una por ROI: formato, version y caducidad. */

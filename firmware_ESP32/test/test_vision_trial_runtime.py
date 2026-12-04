@@ -81,6 +81,7 @@ bool roi_store_snapshot(roi_blob_t *);
 #include "modules/calibration/calibration_core.h"
 #define CAMERA_CAL_FRAME_WIDTH 640U
 #define CAMERA_CAL_FRAME_HEIGHT 480U
+#define CAMERA_CAPTURE_INTERVAL_MS 5000U
 #define PIXFORMAT_GRAYSCALE 1
 #define OV3660_PID 0x3660
 typedef struct sensor_s sensor_t;
@@ -90,6 +91,7 @@ typedef struct {uint8_t *buf; size_t len; uint32_t width,height;
                 int format; struct timeval timestamp;} camera_fb_t;
 camera_fb_t *camera_capture(void);
 void camera_release(camera_fb_t *);
+uint32_t camera_cfg_publish_interval_ms(void);
 ''',
 }
 

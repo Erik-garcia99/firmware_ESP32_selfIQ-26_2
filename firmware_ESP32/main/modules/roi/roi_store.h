@@ -19,8 +19,10 @@ esp_err_t roi_store_lock_init(void);
  * estado vacio y devuelve ESP_ERR_INVALID_CRC. */
 esp_err_t roi_store_init(void);
 
-/* Guarda el conjunto y actualiza la copia en RAM. No escribe NVS si el blob
- * es identico al actual (evita desgaste). Thread-safe respecto a snapshot. */
+/* Guarda vigente + anterior, con CRC y relectura antes de recolectar.
+ * Requiere version creciente, salvo replay identico (no gira el respaldo).
+ * No escribe el conjunto si es identico; reintenta mantenimiento pendiente.
+ * Serializado con todos los escritores de calibracion. */
 esp_err_t roi_store_save(const roi_def_t *rois, size_t count,
                          uint32_t config_version);
 
@@ -30,6 +32,11 @@ esp_err_t roi_store_save(const roi_def_t *rois, size_t count,
  * puntero al estado interno, por lo que es seguro frente a roi_store_save()
  * concurrente. */
 bool roi_store_snapshot(roi_blob_t *out);
+
+/* Geometria inmediatamente anterior, validada por CRC. Sus referencias quedan
+ * bajo las claves de su version (salvo borrado de mantenimiento explicito).
+ * No lo activa ni restaura calibraciones automaticamente. */
+bool roi_store_previous_snapshot(roi_blob_t *out);
 
 /* Deprecado: retiene puntero al estado interno, no thread-safe frente a
  * roi_store_save(). Solo válido en arranque cuando nadie más escribe.

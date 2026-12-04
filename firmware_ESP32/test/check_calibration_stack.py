@@ -33,7 +33,14 @@ def main():
                            'vr_measure', 'lp_measure'],
         'vision_load': ['camera_task', 'vision_pilot_process_frame', 'pilot_process',
                         'load', 'bound_now', 'current_binding',
-                        'calibration_store_get_active', 'get_active', 'load_blob', 'decode'],
+                         'calibration_store_get_active', 'get_active', 'load_blob', 'decode'],
+        'roi_rotate': ['mqtt_event', 'handle_roi_set', 'roi_store_save',
+                       'roi_history_save', 'read_history', 'history_valid',
+                       'roi_blob_verify', 'roi_blob_crc'],
+        'roi_migrate': ['mqtt_event', 'handle_roi_set', 'roi_store_save',
+                        'roi_history_prune', 'calibration_store_migrate_legacy', 'decode'],
+        'cfg_set': ['mqtt_event', 'handle_cfg_set', 'cfg_cmd_parse_set',
+                    'camera_cfg_set', 'cfg_send_ack', 'mqtt_publish_ack_json'],
     }
     # Missing/renamed/inlined symbols require review, not silent success.
     missing = sorted({name for path in paths.values() for name in path} - frames.keys())
@@ -44,10 +51,13 @@ def main():
     reserve = 2048  # Allowance, not a measured upper bound on library calls.
     camera_header = header.parents[1] / 'camera/camera_lib.h'
     camera_budget = int(re.search(r'#define CAMERA_TASK_STACK_BYTES (\d+)U',
-                                 camera_header.read_text())[1])
+                                  camera_header.read_text())[1])
+    mqtt_budget = int(re.search(r'#define MQTT_TASK_STACK_BYTES (\d+)U',
+                                header.read_text())[1])
     for action, path in paths.items():
         known = sum(frames[name] for name in path)
-        task_budget = camera_budget if action.startswith('vision_') else budget
+        task_budget = (camera_budget if action.startswith('vision_') else
+                       mqtt_budget if action.startswith('roi_') else budget)
         print(f'{action}: known frames={known} B, library allowance={reserve} B, budget={task_budget} B')
         if known + reserve > task_budget:
             raise SystemExit(f'Insufficient stack allowance for {action}')

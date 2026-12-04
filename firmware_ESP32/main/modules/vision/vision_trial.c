@@ -65,8 +65,9 @@ static int64_t pilot_load_checked_us;
 /* Referencia de produccion (pareja de la app + kernel por ROI). El slot
  * experimental (selfiq_vexp) queda solo para diagnostico. */
 #define PROD_MAX_ROI 2U
-/* Fase 6 incremento 2: publicar por cambio de mediana o por latido. El latido
- * de 30 s deja margen frente al umbral `stale` de 60 s de la API. */
+/* Fase 7B: dos vías de publicación. Latido = perfil cfg.set (15 s / 2 min /
+ * 5 min / 5 s base); evento = cambio de >=5 puntos en la mediana de la ROI.
+ * PROD_HEARTBEAT_US se conserva como valor del arnés host. */
 #define PROD_PUBLISH_DELTA 5U
 #define PROD_HEARTBEAT_US 30000000LL
 /* Fase 6 incremento 3: cámara movida tras N rechazos de fondo consecutivos;
@@ -707,15 +708,23 @@ static uint8_t median_push(unsigned slot, uint8_t value) {
     return (uint8_t)((sorted[count / 2U - 1U] + sorted[count / 2U]) / 2U);
 }
 
-/* Fase 6 incremento 2: publicar si la mediana cambio lo bastante o si vencio
- * el latido. El primer valor tras cargar la referencia siempre se publica. */
+/* Fase 7B: cálculo (mediana/histeresis/cam_moved) sigue siendo Fase 6, pero
+ * analizar y publicar son independientes. Publica por latido del perfil activo
+ * (15 s / 2 min / 5 min / 5 s base) o por evento: cambio >=5 puntos en la
+ * mediana (p. ej. 100 % -> 75 %). El suelo de 5 s = un análisis evita publicar
+ * dos veces por el mismo fotograma y mantiene baja la carga de la cámara.
+ * Vencido el TTL, camera_cfg_publish_interval_ms() devuelve 5 s (fail-safe). */
 static bool production_should_publish(unsigned slot, uint8_t pct, int64_t now) {
     if (slot >= PROD_MAX_ROI) return false;
     if (!production_published_us[slot]) return true;
+    int64_t elapsed = now - production_published_us[slot];
+    if (elapsed < (int64_t)CAMERA_CAPTURE_INTERVAL_MS * 1000LL)
+        return false; /* suelo anti-inundación: máximo una publicación/5 s */
     int delta = (int)pct - (int)production_last_published_pct[slot];
     if (delta < 0) delta = -delta;
-    return (unsigned)delta >= PROD_PUBLISH_DELTA ||
-           now - production_published_us[slot] >= PROD_HEARTBEAT_US;
+    if ((unsigned)delta >= PROD_PUBLISH_DELTA) return true;
+    int64_t period_us = (int64_t)camera_cfg_publish_interval_ms() * 1000LL;
+    return elapsed >= period_us;
 }
 
 /* Fase 6 incremento 3: un solo aviso cam_moved por episodio, con reintento
@@ -1018,8 +1027,9 @@ static void pilot_process(const camera_fb_t *frame, int64_t now) {
     pilot_health.relative_unclamped_q8 = result.value.relative_unclamped_q8;
     pilot_health.captured_us = input.captured_us;
     /* Only production results can enter the durable-receipt MQTT queue.
-     * Fase 6: solo si la mediana cambio >= delta o vencio el latido de 30 s;
-     * retry a full queue at most once/second.
+     * Fase 7B: analisis cada 5 s; publicacion por latido del perfil cfg.set
+     * (15 s / 2 min / 5 min / 5 s base) o por cambio >=5 puntos, con suelo
+     * de 5 s. Reintento de cola llena <= 1/s.
      * Never reuse a previous percentage on frame/context rejection. */
     if (using_production && !production_cam_moved_active[slot] &&
         production_should_publish(slot, pilot_health.occupancy_smoothed_pct, now) &&

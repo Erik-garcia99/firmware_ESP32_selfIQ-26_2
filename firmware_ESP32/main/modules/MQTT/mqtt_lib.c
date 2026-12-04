@@ -27,6 +27,7 @@
 #include "modules/calibration/calibration_core.h"
 #include "modules/calibration/calibration_store.h"
 #include "modules/camera/camera_lib.h"
+#include "modules/cfg/cfg_cmd.h"
 #include "modules/roi/roi_cmd.h"
 #include "modules/roi/roi_core.h"
 #include "modules/roi/roi_store.h"
@@ -266,6 +267,65 @@ static void roi_send_ack(const char *req_id, bool ok, uint32_t version,
   else
     ESP_LOGE(TAG, "ROI ack no enviado: req=%s err=%s", req_id,
              esp_err_to_name(err));
+}
+
+/* Fase 7B:ACK de cfg.set por el mismo topico que roi_ack. La RPi correlaciona
+ * por req_id y lee profile/interval_s/ttl_s del resultado. */
+static void cfg_send_ack(const char *req_id, bool ok, const cfg_set_t *req,
+                         const char *error) {
+  char payload[CFG_ACK_JSON_SIZE];
+  bool built = (ok && req)
+      ? cfg_cmd_ack_ok(payload, sizeof(payload), req)
+      : cfg_cmd_ack_error(payload, sizeof(payload), req_id ? req_id : "",
+                          error ? error : "rejected");
+  if (!built) {
+    ESP_LOGE(TAG, "CFG ack no construido: req=%s", req_id ? req_id : "?");
+    return;
+  }
+  esp_err_t err = mqtt_publish_ack_json(payload);
+  if (err == ESP_OK)
+    ESP_LOGI(TAG, "CFG ack enviado: req=%s ok=%d", req_id ? req_id : "?",
+             ok ? 1 : 0);
+  else
+    ESP_LOGE(TAG, "CFG ack no enviado: req=%s err=%s", req_id ? req_id : "?",
+             esp_err_to_name(err));
+}
+
+static camera_profile_t cfg_to_camera_profile(cfg_profile_t profile) {
+  switch (profile) {
+  case CFG_PROFILE_HIGH: return CAMERA_PROFILE_HIGH;
+  case CFG_PROFILE_NORMAL: return CAMERA_PROFILE_NORMAL;
+  case CFG_PROFILE_LOW: return CAMERA_PROFILE_LOW;
+  case CFG_PROFILE_BASE: return CAMERA_PROFILE_BASE;
+  }
+  return CAMERA_PROFILE_BASE;
+}
+
+static void handle_cfg_set(const cJSON *root) {
+  cfg_set_t request;
+  if (!cfg_cmd_parse_set(root, &request)) {
+    char req_id[CFG_REQ_ID_SIZE] = {0};
+    roi_cmd_extract_req_id(root, req_id, sizeof(req_id));
+    if (req_id[0]) {
+      ESP_LOGW(TAG, "CFG set rechazado: req=%s error=invalid_payload", req_id);
+      cfg_send_ack(req_id, false, NULL, "invalid_payload");
+    } else {
+      ESP_LOGW(TAG, "CFG set rechazado: payload invalido sin req_id");
+    }
+    return;
+  }
+  esp_err_t err = camera_cfg_set(cfg_to_camera_profile(request.profile),
+                                 request.interval_s, request.ttl_s);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "CFG set no aplicado: req=%s err=%s", request.req_id,
+             esp_err_to_name(err));
+    cfg_send_ack(request.req_id, false, NULL, "rejected");
+    return;
+  }
+  ESP_LOGI(TAG, "CFG set aplicado: req=%s profile=%s interval=%lus ttl=%lus",
+           request.req_id, cfg_profile_name(request.profile),
+           (unsigned long)request.interval_s, (unsigned long)request.ttl_s);
+  cfg_send_ack(request.req_id, true, &request, NULL);
 }
 
 static void handle_roi_set(const cJSON *root) {
@@ -714,6 +774,8 @@ static void mqtt_event(void *args, esp_event_base_t base, int32_t event_id,
         esp_err_t err = vision_trial_submit(root, event->retain);
         if (err != ESP_OK)
           ESP_LOGW(TAG, "vision.experimental rejected: %s", esp_err_to_name(err));
+      } else if (!strcmp(cmd_type, "cfg.set")) {
+        handle_cfg_set(root);
       } else if (!strcmp(cmd_type, "roi.set")) {
         handle_roi_set(root);
       } else if (!strcmp(cmd_type, "snapshot.request")) {

@@ -37,6 +37,66 @@ static char s_gateway_ip[IPV4_TEXT_SIZE];
 static char s_node_id[UUID_TEXT_SIZE];
 static char s_branch_id[UUID_TEXT_SIZE];
 
+/* Fase 7B: estado del perfil de publicación. Lecturas/escrituras desde la
+ * tarea MQTT y la tarea de cámara se protegen con una sección crítica corta. */
+static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
+static camera_profile_t s_cfg_profile = CAMERA_PROFILE_BASE;
+static uint32_t s_cfg_interval_s = 5U;
+static uint32_t s_cfg_ttl_s = 60U;
+static int64_t s_cfg_at_us = 0;
+
+static bool cfg_expired_locked(void)
+{
+    if (s_cfg_profile == CAMERA_PROFILE_BASE || s_cfg_at_us == 0)
+        return false;
+    return esp_timer_get_time() - s_cfg_at_us >= (int64_t)s_cfg_ttl_s * 1000000LL;
+}
+
+esp_err_t camera_cfg_set(camera_profile_t profile, uint32_t interval_s,
+                         uint32_t ttl_s)
+{
+    if (profile > CAMERA_PROFILE_LOW || interval_s < 5U || interval_s > 3600U ||
+        ttl_s < 5U || ttl_s > 3600U)
+        return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&s_cfg_mux);
+    s_cfg_profile = profile;
+    s_cfg_interval_s = interval_s;
+    s_cfg_ttl_s = ttl_s;
+    s_cfg_at_us = esp_timer_get_time();
+    portEXIT_CRITICAL(&s_cfg_mux);
+    ESP_LOGI(TAG, "CFG_SET: profile=%d interval_s=%lu ttl_s=%lu",
+             (int)profile, (unsigned long)interval_s, (unsigned long)ttl_s);
+    return ESP_OK;
+}
+
+camera_profile_t camera_cfg_profile(void)
+{
+    portENTER_CRITICAL(&s_cfg_mux);
+    bool expired = cfg_expired_locked();
+    camera_profile_t profile = s_cfg_profile;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    return expired ? CAMERA_PROFILE_BASE : profile;
+}
+
+uint32_t camera_cfg_publish_interval_ms(void)
+{
+    portENTER_CRITICAL(&s_cfg_mux);
+    bool expired = cfg_expired_locked();
+    uint32_t interval = s_cfg_interval_s;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    if (expired || interval < 5U)
+        interval = 5U;
+    return interval * 1000U;
+}
+
+uint32_t camera_cfg_ttl_s(void)
+{
+    portENTER_CRITICAL(&s_cfg_mux);
+    uint32_t ttl = s_cfg_ttl_s;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    return ttl;
+}
+
 /* GPIO del modelo AI-Thinker ESP32-CAM clasico. */
 #define CAM_PIN_PWDN   32
 #define CAM_PIN_RESET  -1
@@ -956,8 +1016,8 @@ static void camera_task(void *arg)
             float fps = (float)frames_in_window * 1000.0f / (float)CAMERA_HEALTH_INTERVAL_MS;
             uint32_t heap = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
             uint32_t uptime_s = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000);
-            /* Perfil actual: 0 = normal (Fase 7B lo cambia via cfg.set). */
-            const int profile = 0;
+            /* Fase 7B: perfil recibido por cfg.set; vence a base tras el TTL. */
+            const int profile = (int)camera_cfg_profile();
 
             esp_err_t r;
             r = mqtt_queue_value("cam_fps", (double)fps);

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "calibration_core.h"
+#include "modules/roi/roi_core.h"
 
 /* Almacenamiento por ROI, nunca se guardan fotografias. UUID como texto. */
 #define CAL_STORE_UUID_CHARS 36U
@@ -44,6 +45,18 @@ typedef struct {
 
 /* Requiere nvs_flash_init() previo. No modifica registros ni elimina NVS. */
 esp_err_t calibration_store_init(void);
+/* Serializa todos los escritores de calibracion y la rotacion ROI.
+ * No bloquea: ESP_ERR_INVALID_STATE si otra operacion sigue en curso.
+ * Un begin exitoso requiere exactamente un end; los lectores ven revision impar. */
+esp_err_t calibration_store_write_begin(void);
+void calibration_store_write_end(void);
+/* Identidad de almacenamiento por UUID + config_version (colisiones se
+ * comprueban tambien contra los metadatos completos del blob). */
+esp_err_t calibration_store_config_key(char kind, const char *roi_id,
+                                       uint32_t config_version, char key[16]);
+/* Interno: llamar solo bajo write_begin. Migra sin perder datos las claves
+ * por UUID del firmware anterior. La lectura admite legacy si no hay espacio. */
+esp_err_t calibration_store_migrate_legacy(const roi_blob_t *current);
 /* Guarda en un unico borrador durable por ROI. No reemplaza pareja activa. */
 esp_err_t calibration_store_save_draft(const cal_store_reference_t *ref);
 esp_err_t calibration_store_get_draft(const char *roi_id, cal_store_pair_t *out);

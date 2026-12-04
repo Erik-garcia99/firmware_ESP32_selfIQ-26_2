@@ -50,6 +50,8 @@ run vision "$T/test_vision_core.c" "$M/calibration_core.c" \
 run capture "$T/test_calibration_capture.c" "$M/calibration_capture.c" \
             "$M/calibration_core.c" "$M/calibration_sha256.c"
 run store "$T/test_calibration_store.c" "$M/calibration_store.c" "$M/calibration_core.c"
+if ! python3 -m unittest discover -s "$T" -p 'test_roi_retention.py' -v; then fail=1; fi
+run cfg   "$T/test_cfg_cmd.c"           "main/modules/cfg/cfg_cmd.c" "$CJSON/cJSON.c"
 run cmd   "$T/test_calibration_cmd.c"   "$M/calibration_cmd.c" "$CJSON/cJSON.c"
 run flow  "$T/test_calibration_flow.c"  "$M/calibration_cmd.c" "$M/calibration_core.c" \
           "$M/calibration_frame.c" "$CJSON/cJSON.c"

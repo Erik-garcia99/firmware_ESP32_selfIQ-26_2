@@ -19,6 +19,18 @@ uint32_t calibration_store_revision(void) {
     return atomic_load_explicit(&s_active_revision, memory_order_acquire);
 }
 
+esp_err_t calibration_store_write_begin(void) {
+    if (atomic_flag_test_and_set_explicit(&s_commit_busy, memory_order_acquire))
+        return ESP_ERR_INVALID_STATE;
+    atomic_fetch_add_explicit(&s_active_revision, 1, memory_order_acq_rel);
+    return ESP_OK;
+}
+
+void calibration_store_write_end(void) {
+    atomic_fetch_add_explicit(&s_active_revision, 1, memory_order_release);
+    atomic_flag_clear_explicit(&s_commit_busy, memory_order_release);
+}
+
 /* Formato binario fijo, sin structs con padding. Cada banco es autocontenido.
  * (magic, version, flags, IDs, hash, versiones, capturas, descriptores, CRC).
  */
@@ -139,17 +151,47 @@ static esp_err_t decode(const uint8_t *src, cal_store_pair_t *p) {
 }
 /* CRC32 de UUID completo para nombres cortos de clave. Una colision no se
  * acepta silenciosamente: cada blob contiene el UUID y se verifica al leer. */
-static esp_err_t make_key(char kind, const char *roi, char dst[16]) {
+static esp_err_t legacy_key(char kind, const char *roi, char dst[16]) {
     if (!uuid_ok(roi)) return ESP_ERR_INVALID_ARG;
     int n = snprintf(dst, 16, "%c%08lx", kind,
                      (unsigned long)crc32_bytes((const uint8_t *)roi, CAL_STORE_UUID_CHARS));
     return n == 9 ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t calibration_store_config_key(char kind, const char *roi,
+        uint32_t config_version, char dst[16]) {
+    if (!uuid_ok(roi) || !dst || !kind || !strchr("dabsk", kind)) return ESP_ERR_INVALID_ARG;
+    uint8_t identity[CAL_STORE_UUID_CHARS + 4U];
+    memcpy(identity, roi, CAL_STORE_UUID_CHARS);
+    write32(identity + CAL_STORE_UUID_CHARS, config_version);
+    int n = snprintf(dst, 16, "%c%08lx", kind,
+                     (unsigned long)crc32_bytes(identity, sizeof(identity)));
+    return n == 9 ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t make_key(char kind, const char *roi, char dst[16]) {
+    roi_blob_t current;
+    if (!roi_store_snapshot(&current)) return ESP_ERR_INVALID_STATE;
+    return calibration_store_config_key(kind, roi, current.config_version, dst);
 }
 static esp_err_t load_blob(nvs_handle_t handle, const char *key,
                            const char *roi_id, cal_store_pair_t *out) {
     uint8_t bytes[CAL_RECORD_LENGTH];
     size_t len = sizeof(bytes);
     esp_err_t err = nvs_get_blob(handle, key, bytes, &len);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        char old[16];
+        if (legacy_key(key[0], roi_id, old) != ESP_OK) return ESP_ERR_INVALID_ARG;
+        len = sizeof(bytes);
+        err = nvs_get_blob(handle, old, bytes, &len);
+        if (err == ESP_OK) {
+            if (len != sizeof(bytes)) return ESP_ERR_INVALID_SIZE;
+            roi_blob_t current;
+            if (!roi_store_snapshot(&current) ||
+                read32(bytes + CAL_RECORD_CONFIG_OFFSET) != current.config_version)
+                return ESP_ERR_NVS_NOT_FOUND;
+        }
+    }
     if (err != ESP_OK) return err;
     if (len != sizeof(bytes)) return ESP_ERR_INVALID_SIZE;
     err = decode(bytes, out);
@@ -164,6 +206,8 @@ static esp_err_t write_blob(nvs_handle_t handle, const char *key,
     esp_err_t err = load_blob(handle, key, pair->roi_id, &existing);
     if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
         return err; /* Incluye colision de clave y dato previo corrupto. */
+    if (err == ESP_OK && existing.config_version != pair->config_version)
+        return ESP_ERR_INVALID_STATE;
     err = nvs_set_blob(handle, key, bytes, sizeof(bytes));
     if (err == ESP_OK) err = nvs_commit(handle);
     if (err != ESP_OK) return err;
@@ -179,6 +223,10 @@ static esp_err_t selector(nvs_handle_t handle, const char *roi_id, uint8_t *valu
     esp_err_t err = make_key('s', roi_id, key);
     if (err != ESP_OK) return err;
     err = nvs_get_u8(handle, key, value);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        if (legacy_key('s', roi_id, key) != ESP_OK) return ESP_ERR_INVALID_ARG;
+        err = nvs_get_u8(handle, key, value);
+    }
     if (err == ESP_OK && *value > 1U) return ESP_ERR_INVALID_CRC;
     return err;
 }
@@ -236,7 +284,7 @@ esp_err_t calibration_store_get_active(const char *roi_id, cal_store_pair_t *out
     return get_active(roi_id, out, true);
 }
 
-esp_err_t calibration_store_save_draft(const cal_store_reference_t *ref) {
+static esp_err_t save_draft(const cal_store_reference_t *ref) {
     if (!ref || !ref->descriptor || !uuid_ok(ref->roi_id) ||
         !uuid_ok(ref->calibration_id) || !uuid_ok(ref->capture_id) ||
         !hash_ok(ref->context_hash) || !ref->calibration_version ||
@@ -424,7 +472,7 @@ esp_err_t calibration_store_commit(const char *roi_id, const char *calibration_i
     return err;
 }
 
-esp_err_t calibration_store_cancel(const char *roi_id, const char *calibration_id) {
+static esp_err_t cancel_draft(const char *roi_id, const char *calibration_id) {
     if (!uuid_ok(roi_id) || !uuid_ok(calibration_id)) return ESP_ERR_INVALID_ARG;
     char key[16];
     esp_err_t err = make_key('d', roi_id, key);
@@ -593,6 +641,12 @@ static esp_err_t kernel_read_raw(nvs_handle_t h, const char *key,
     *out_len = 0;
     size_t len = 0;
     esp_err_t err = nvs_get_blob(h, key, NULL, &len);
+    char old_key[16];
+    if (err == ESP_ERR_NVS_NOT_FOUND && roi_id &&
+        legacy_key('k', roi_id, old_key) == ESP_OK) {
+        err = nvs_get_blob(h, old_key, NULL, &len);
+        if (err == ESP_OK) key = old_key;
+    }
     if (err != ESP_OK) return err; /* Incluye ESP_ERR_NVS_NOT_FOUND. */
     if (len < CAL_KERNEL_HEADER_BYTES || len > CAL_KERNEL_MAX_BYTES)
         return ESP_ERR_INVALID_SIZE;
@@ -609,7 +663,7 @@ static esp_err_t kernel_read_raw(nvs_handle_t h, const char *key,
     return ESP_OK;
 }
 
-esp_err_t calibration_store_save_kernel_ref(const cal_kernel_ref_t *ref) {
+static esp_err_t save_kernel_ref(const cal_kernel_ref_t *ref) {
     if (!ref || !ref->tiles || !uuid_ok(ref->roi_id) ||
         !ref->calibration_version)
         return ESP_ERR_INVALID_ARG;
@@ -644,6 +698,8 @@ esp_err_t calibration_store_save_kernel_ref(const cal_kernel_ref_t *ref) {
             uint8_t *prev = NULL;
             size_t prev_len = 0;
             err = kernel_read_raw(h, key, ref->roi_id, &prev, &prev_len);
+            if (err == ESP_OK && read32(prev + CAL_KERNEL_CONFIG_OFFSET) != ref->config_version)
+                err = ESP_ERR_INVALID_STATE;
             free(prev);
             if (err == ESP_ERR_INVALID_CRC || err == ESP_ERR_INVALID_SIZE) {
                 ESP_LOGW(TAG, "Kernel previo ilegible (%s); se reescribe",
@@ -717,7 +773,7 @@ esp_err_t calibration_store_get_kernel_ref(cal_kernel_ref_t *ref) {
     return ESP_OK;
 }
 
-esp_err_t calibration_store_set_kernel_full_pixels(const char *roi_id,
+static esp_err_t set_kernel_full_pixels(const char *roi_id,
                                                    uint32_t config_version,
                                                    uint32_t calibration_version,
                                                    uint32_t full_pixels) {
@@ -768,7 +824,7 @@ esp_err_t calibration_store_set_kernel_full_pixels(const char *roi_id,
     return err;
 }
 
-esp_err_t calibration_store_drop_kernel_ref(const char *roi_id) {
+static esp_err_t drop_kernel_ref(const char *roi_id) {
     if (!uuid_ok(roi_id)) return ESP_ERR_INVALID_ARG;
     char key[16];
     esp_err_t err = make_key('k', roi_id, key);
@@ -786,9 +842,129 @@ esp_err_t calibration_store_drop_kernel_ref(const char *roi_id) {
     if (err == ESP_OK) ESP_LOGI(TAG, "Kernel de %s borrado", roi_id);
     return err;
 }
+
+esp_err_t calibration_store_migrate_legacy(const roi_blob_t *current) {
+    if (!current || current->count > ROI_MAX) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    for (unsigned i = 0; i < current->count && err == ESP_OK; ++i) {
+        const char *id = current->rois[i].id;
+        for (const char *kind = "dabks"; *kind && err == ESP_OK; ++kind) {
+            char old[16], key[16];
+            err = legacy_key(*kind, id, old);
+            if (err == ESP_OK) err = calibration_store_config_key(
+                *kind, id, current->config_version, key);
+            if (err != ESP_OK || !strcmp(old, key)) continue;
+            size_t len = 0;
+            uint8_t byte = 0;
+            err = *kind == 's' ? nvs_get_u8(h, old, &byte)
+                               : nvs_get_blob(h, old, NULL, &len);
+            if (err == ESP_ERR_NVS_NOT_FOUND) { err = ESP_OK; continue; }
+            if (err != ESP_OK) break;
+            if (*kind == 's') {
+                if (byte > 1) { err = ESP_ERR_INVALID_CRC; break; }
+                len = 1;
+            }
+            if (!len || len > CAL_KERNEL_MAX_BYTES) { err = ESP_ERR_INVALID_SIZE; break; }
+            uint8_t *data = malloc(len), *check = malloc(len);
+            if (!data || !check) {
+                free(data); free(check); err = ESP_ERR_NO_MEM; break;
+            }
+            if (*kind == 's') data[0] = byte;
+            else err = nvs_get_blob(h, old, data, &len);
+            bool relevant = true;
+            if (err == ESP_OK && *kind == 'k') {
+                err = kernel_validate(data, len, id);
+                relevant = err == ESP_OK &&
+                    read32(data + CAL_KERNEL_CONFIG_OFFSET) == current->config_version;
+            } else if (err == ESP_OK && *kind != 's') {
+                cal_store_pair_t pair;
+                err = len == CAL_RECORD_LENGTH ? decode(data, &pair) : ESP_ERR_INVALID_SIZE;
+                if (err == ESP_OK && strcmp(pair.roi_id, id)) err = ESP_ERR_INVALID_STATE;
+                relevant = err == ESP_OK && pair.config_version == current->config_version;
+            }
+            size_t size = len;
+            if (err == ESP_OK && relevant) {
+                /* Preferir una escritura nueva ya existente tras reinicio a la
+                 * copia legacy antigua. Nunca sobrescribirla con la antigua. */
+                esp_err_t exists = *kind == 's' ? nvs_get_u8(h, key, check)
+                    : nvs_get_blob(h, key, check, &size);
+                if (exists == ESP_ERR_NVS_NOT_FOUND) {
+                    err = *kind == 's' ? nvs_set_u8(h, key, byte)
+                                      : nvs_set_blob(h, key, data, len);
+                    if (err == ESP_OK) err = nvs_commit(h);
+                    size = len;
+                    if (err == ESP_OK) err = *kind == 's' ? nvs_get_u8(h, key, check)
+                        : nvs_get_blob(h, key, check, &size);
+                    if (err == ESP_OK && (size != len || memcmp(data, check, len)))
+                        err = ESP_ERR_INVALID_CRC;
+                } else if (exists != ESP_OK) err = exists;
+                else if (*kind == 'k') {
+                    err = kernel_validate(check, size, id);
+                    if (err == ESP_OK && read32(check + CAL_KERNEL_CONFIG_OFFSET) != current->config_version)
+                        err = ESP_ERR_INVALID_STATE;
+                }
+                else if (*kind != 's') {
+                    cal_store_pair_t pair;
+                    err = size == CAL_RECORD_LENGTH ? decode(check, &pair) : ESP_ERR_INVALID_SIZE;
+                    if (err == ESP_OK && (strcmp(pair.roi_id, id) ||
+                        pair.config_version != current->config_version))
+                        err = ESP_ERR_INVALID_STATE;
+                }
+                else if (check[0] > 1) err = ESP_ERR_INVALID_CRC;
+            }
+            free(data); free(check);
+        }
+    }
+    nvs_close(h);
+    return err;
+}
+
 typedef struct {
     size_t count;
 } cal_erase_scan_t;
+
+esp_err_t calibration_store_save_draft(const cal_store_reference_t *ref) {
+    esp_err_t err = calibration_store_write_begin();
+    if (err != ESP_OK) return err;
+    err = save_draft(ref);
+    calibration_store_write_end();
+    return err;
+}
+
+esp_err_t calibration_store_cancel(const char *roi_id, const char *calibration_id) {
+    esp_err_t err = calibration_store_write_begin();
+    if (err != ESP_OK) return err;
+    err = cancel_draft(roi_id, calibration_id);
+    calibration_store_write_end();
+    return err;
+}
+
+esp_err_t calibration_store_save_kernel_ref(const cal_kernel_ref_t *ref) {
+    esp_err_t err = calibration_store_write_begin();
+    if (err != ESP_OK) return err;
+    err = save_kernel_ref(ref);
+    calibration_store_write_end();
+    return err;
+}
+
+esp_err_t calibration_store_set_kernel_full_pixels(const char *roi_id,
+        uint32_t config_version, uint32_t calibration_version, uint32_t full_pixels) {
+    esp_err_t err = calibration_store_write_begin();
+    if (err != ESP_OK) return err;
+    err = set_kernel_full_pixels(roi_id, config_version, calibration_version, full_pixels);
+    calibration_store_write_end();
+    return err;
+}
+
+esp_err_t calibration_store_drop_kernel_ref(const char *roi_id) {
+    esp_err_t err = calibration_store_write_begin();
+    if (err != ESP_OK) return err;
+    err = drop_kernel_ref(roi_id);
+    calibration_store_write_end();
+    return err;
+}
 
 static esp_err_t scan_namespace(cal_erase_scan_t *scan) {
     if (!scan) return ESP_ERR_INVALID_ARG;

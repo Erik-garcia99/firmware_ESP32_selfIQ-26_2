@@ -214,6 +214,7 @@ void app_main(void) {
     ESP_LOGE(TAG, "No se pudo crear tarea de camara: %s", esp_err_to_name(err));
   }
   bool on_ap = false;
+  bool saved_wifi_started = false;
   unsigned rounds = 0;
   TickType_t last_probe = 0, last_mqtt = 0;
   while (1) {
@@ -224,7 +225,12 @@ void app_main(void) {
                  (unsigned)WIFI_NETWORK_ROUNDS,
                  (unsigned)WIFI_TOTAL_CONNECT_ATTEMPTS);
         ++rounds;
-        wifi_connect_saved();
+        /* On a later disconnect the Wi-Fi handler is already using its five
+         * attempts. Wait for that result instead of resetting its budget. */
+        if (!saved_wifi_started) {
+          wifi_connect_saved();
+          saved_wifi_started = true;
+        }
         if (wifi_wait()) {
           rounds = 0;
           last_mqtt = 0;
@@ -247,12 +253,12 @@ void app_main(void) {
         ESP_LOGI(TAG, "[NETWORK] LOCAL_AP_READY; broker %s:%u", RPI_IP_SETUP,
                  (unsigned)MQTT_DEFAULT_PORT);
       } else {
-        /* If gateway is absent, occasionally try saved router again. */
+        /* Stay in recovery. Do not retry the obsolete router before each AP scan. */
         on_ap = false;
-        rounds = 0;
+        rounds = WIFI_NETWORK_ROUNDS;
         ESP_LOGW(TAG, "[NETWORK] AP_UNREACHABLE; nuevo ciclo en %u ms",
-                 (unsigned)WIFI_RECOVER_MS);
-        vTaskDelay(pdMS_TO_TICKS(WIFI_RECOVER_MS));
+                 (unsigned)WIFI_AP_RETRY_MS);
+        vTaskDelay(pdMS_TO_TICKS(WIFI_AP_RETRY_MS));
       }
       continue;
     }
