@@ -21,7 +21,9 @@
 #define CAMERA_JPEG_QUALITY_MIN 0
 #define CAMERA_JPEG_QUALITY_MAX 63
 #define CAMERA_FRAME_BUFFER_COUNT 2U
-#define CAMERA_CAPTURE_INTERVAL_MS 1000U
+/* Fase 7B: análisis local fijo cada 5 s; el intervalo de PUBLICACIÓN de
+ * roi_occ lo decide el backend con cfg.set (15 s / 2 min / 5 min / 5 s base). */
+#define CAMERA_CAPTURE_INTERVAL_MS 5000U
 #define CAMERA_INIT_RETRY_MS 5000U
 #define CAMERA_TASK_STACK_BYTES 8192U
 /* Umbral de diagnostico, no garantia de margen para todas las escenas/rutas. */
@@ -148,5 +150,21 @@ const char *camera_cal_status_code(camera_cal_status_t status);
  * esten listos. Cadenas vacias deshabilitan el envio. */
 void camera_set_snapshot_target(const char *gateway_ip, const char *node_id,
                                 const char *branch_id);
+
+/* Fase 7B — perfil de muestreo recibido por `cfg.set`. El análisis sigue cada
+ * CAMERA_CAPTURE_INTERVAL_MS; estos valores solo gobieran la publicación. Si
+ * vence el TTL (backend/gateway caídos) o el nodo reinicia, vuelve a base. */
+typedef enum {
+    CAMERA_PROFILE_BASE = 0,
+    CAMERA_PROFILE_HIGH = 1,
+    CAMERA_PROFILE_NORMAL = 2,
+    CAMERA_PROFILE_LOW = 3,
+} camera_profile_t;
+
+esp_err_t camera_cfg_set(camera_profile_t profile, uint32_t interval_s,
+                         uint32_t ttl_s);
+camera_profile_t camera_cfg_profile(void);
+uint32_t camera_cfg_publish_interval_ms(void);
+uint32_t camera_cfg_ttl_s(void);
 
 #endif

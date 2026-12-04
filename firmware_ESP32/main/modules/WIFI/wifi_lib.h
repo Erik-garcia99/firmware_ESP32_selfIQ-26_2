@@ -17,8 +17,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 //++++++++++++++++++++++ macros
-// intentara conectarse con las credenicales actuales 5 veces, esperara 1
-// minutos antes de volver a petdir de nuevo las credenciales.
+// Tras cinco intentos con lo guardado, buscar el AP hasta recuperarse.
 #define ESP_MAX_RETRY 4 // 1 intento inicial + 4 reintentos = 5
 
 #define WIFI_TOTAL_CONNECT_ATTEMPTS (ESP_MAX_RETRY + 1U)
@@ -34,15 +33,16 @@
 #define PSWD_RPI "$elfIQ-4dmi-1"
 
 // tiempos del mecanismo de recuperacion
-#define WIFI_RECOVER_MS 60000 // espera entre reintentos al perder la red
+#define WIFI_RECOVER_MS 60000 // espera entre reintentos del broker
+#define WIFI_AP_RETRY_MS 15000U // espera entre busquedas del AP de recuperacion
 #define WIFI_RECOVER_TRIES 5  // reservado; nunca borrar por fallo de red
 #define WIFI_CONNECT_TIMEOUT_MS                                                \
   60000                    // espera maxima al conectar a la red nueva
 #define TCP_RETRY_MS 60000 // espera antes de repetir el flujo con la RPI
 #define TCP_UPDATE_TIMEOUT_MS                                                  \
-  300000 // espera maxima de las credenciales de la RPI
+  5000 // consultar pronto; no perder la ventana de actualizacion del AP
 
-#define WIFI_NETWORK_ROUNDS 4U
+#define WIFI_NETWORK_ROUNDS 1U
 #define WIFI_ROUND_RETRY_MS 10000U
 
 

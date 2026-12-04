@@ -116,6 +116,9 @@ camera_fb_t *camera_capture(void) {
     return &framebuffer;
 }
 void camera_release(camera_fb_t *f) { if (f) ++released; }
+/* Fase 7B: en host simulate el perfil activo; 30 s = valor Fase 6 por defecto. */
+static uint32_t host_publish_interval_ms = 30000U;
+uint32_t camera_cfg_publish_interval_ms(void) { return host_publish_interval_ms; }
 bool roi_store_snapshot(roi_blob_t *out) {
     if (snapshot_failed) return false;
     if (revision_after_snapshot && !--revision_after_snapshot) active_revision += 2;
@@ -483,7 +486,8 @@ static void test_median_window(void) {
     median_reset(slot);
 }
 
-/* Fase 6 incremento 2: histeresis de publicacion y latido de 30 s. */
+/* Fase 7B: latido por perfil (30 s en host) + evento por cambio >=5 puntos,
+ * con suelo de un análisis (5 s) entre publicaciones. */
 static void test_publish_hysteresis(void) {
     unsigned slot = 0;
     median_reset(slot);
@@ -495,23 +499,64 @@ static void test_publish_hysteresis(void) {
     production_published_us[slot] = 1000000;
     production_last_published_pct[slot] = 50;
 
-    /* Cambio de 3 puntos antes del latido: no publica. */
+    /* Cambio de 3 puntos: no publica. */
     assert(!production_should_publish(slot, 53, 6000000));
     assert(!production_should_publish(slot, 47, 6000000));
 
-    /* Cambio de 6 puntos: publica de inmediato. */
+    /* Cambio de 6 puntos tras el suelo: publica de inmediato (evento). */
+    assert(!production_should_publish(slot, 56, 5999999)); /* suelo de 5 s */
     assert(production_should_publish(slot, 56, 6000000));
     assert(production_should_publish(slot, 44, 6000000));
 
-    /* Sin cambios durante 30 s: publica el latido. */
-    assert(!production_should_publish(slot, 50, 1000000 + PROD_HEARTBEAT_US - 1));
-    assert(production_should_publish(slot, 50, 1000000 + PROD_HEARTBEAT_US));
+    /* Otro cambio dentro del suelo: no publica dos veces por análisis. */
+    production_published_us[slot] = 6000000;
+    production_last_published_pct[slot] = 56;
+    assert(!production_should_publish(slot, 100, 10999999));
+    assert(production_should_publish(slot, 100, 11000000));
+
+    /* Sin cambios durante el periodo del arnes (30 s): publica el latido. */
+    production_published_us[slot] = 11000000;
+    production_last_published_pct[slot] = 100;
+    assert(!production_should_publish(slot, 100, 11000000 + PROD_HEARTBEAT_US - 1));
+    assert(production_should_publish(slot, 100, 11000000 + PROD_HEARTBEAT_US));
 
     /* Recargar la calibracion reinicia el estado: el primer valor vuelve a salir. */
     median_reset(slot);
     production_published_us[slot] = production_attempt_us[slot] = 0;
     production_last_published_pct[slot] = 0;
     assert(production_should_publish(slot, 0, 99000000));
+    median_reset(slot);
+    host_publish_interval_ms = 30000U;
+}
+
+/* Fase 7B: alto 15 s, normal 2 min, bajo 5 min, base/TTL vencido 5 s.
+ * Sin cambio de mediana: solo actúa el latido del perfil. */
+static void test_publish_interval_follows_profile(void) {
+    unsigned slot = 0;
+    uint32_t original = host_publish_interval_ms;
+    median_reset(slot);
+    production_published_us[slot] = 1000000U;
+    production_last_published_pct[slot] = 50;
+
+    host_publish_interval_ms = 15000U; /* high */
+    assert(!production_should_publish(slot, 50, 1000000 + 15000000LL - 1));
+    assert(production_should_publish(slot, 50, 1000000 + 15000000LL));
+
+    host_publish_interval_ms = 120000U; /* normal */
+    assert(!production_should_publish(slot, 50, 1000000 + 15000000LL));
+    assert(production_should_publish(slot, 50, 1000000 + 120000000LL));
+
+    host_publish_interval_ms = 300000U; /* low */
+    assert(!production_should_publish(slot, 50, 1000000 + 120000000LL));
+    assert(production_should_publish(slot, 50, 1000000 + 300000000LL));
+
+    host_publish_interval_ms = 5000U; /* base / TTL vencido */
+    assert(!production_should_publish(slot, 50, 1000000 + 4999999LL));
+    assert(production_should_publish(slot, 50, 1000000 + 5000000LL));
+
+    host_publish_interval_ms = original;
+    production_published_us[slot] = 0;
+    production_last_published_pct[slot] = 0;
     median_reset(slot);
 }
 
@@ -588,6 +633,7 @@ int main(void) {
     assert(vision_trial_init() == ESP_OK);
     test_median_window();
     test_publish_hysteresis();
+    test_publish_interval_follows_profile();
     test_cam_moved_recovery_guard_pct();
     image(false, false);
     submit(1, 1, "empty", true); assert(stage == 0 && !frames);

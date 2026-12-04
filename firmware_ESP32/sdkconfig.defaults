@@ -1,0 +1,4 @@
+# app_main ejecuta roi_store_init -> roi_history_prune -> calibration_store_migrate_legacy
+# con NVS anidado; el default de 3584 B desbordaba el stack del task main.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_MAIN_TASK_STACK_SIZE=8192
