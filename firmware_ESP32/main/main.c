@@ -10,6 +10,7 @@
 
 // liberias estanadar
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -169,6 +170,25 @@ static bool discover_broker(char *ip, uint16_t *port) {
   return found;
 }
 
+static bool provision_mqtt_credentials(void) {
+  uint8_t mac[MAC_BINARY_SIZE];
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK)
+    return false;
+  char text[MAC_TEXT_SIZE];
+  snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  uint8_t blob[MQTT_CRED_BLOB_MAX];
+  int n = tcp_exchange_bulk(TCP_MQTT_CREDS_REQUEST_OP, (const uint8_t *)text,
+                           strlen(text), blob, sizeof(blob));
+  if (n <= 0) {
+    ESP_LOGW(TAG, "[MQTT] el gateway no entregó credenciales; se reintenta al reabrir la ventana");
+    return false;
+  }
+  esp_err_t err = mqtt_store_credentials(blob, (size_t)n);
+  ESP_LOGI(TAG, "[MQTT] credenciales TLS del nodo: %s", esp_err_to_name(err));
+  return err == ESP_OK;
+}
+
 
 
 void app_main(void) {
@@ -181,6 +201,13 @@ void app_main(void) {
              esp_err_to_name(err));
     return;
   }
+
+  /* Credenciales MQTT/TLS en NVS propia: la principal ya almacena ROI,
+   * calibración y referencias experimentales. */
+  err = mqtt_credentials_init();
+  if (err != ESP_OK)
+    ESP_LOGE(TAG, "[MQTT] NVS de credenciales no disponible: %s",
+             esp_err_to_name(err));
 
   /* ROI se carga antes de MQTT/camara para que un reinicio conserve las zonas. */
   esp_err_t roi_lock_err = roi_store_lock_init();
@@ -218,6 +245,22 @@ void app_main(void) {
   unsigned rounds = 0;
   TickType_t last_probe = 0, last_mqtt = 0;
   while (1) {
+    /* Sin credenciales MQTT el nodo no puede operar: buscar el AP de
+     * aprovisionamiento aunque ya haya una Wi-Fi de tienda guardada. */
+    if (!mqtt_credentials_present() && !on_ap) {
+      mqtt_network_stop();
+      if (wifi_set_credentials(SSID_RPI, PSWD_RPI) == ESP_OK && wifi_wait()) {
+        on_ap = true; saved_wifi_started = false; rounds = 0;
+        last_probe = 0; last_mqtt = 0;
+        ESP_LOGI(TAG, "[NETWORK] AP de aprovisionamiento MQTT listo");
+      } else {
+        ESP_LOGW(TAG, "[MQTT] AP no disponible; se reintenta en 30 s");
+        wifi_connect_saved();
+        saved_wifi_started = true;
+        vTaskDelay(pdMS_TO_TICKS(30000));
+      }
+      continue;
+    }
     if (!esp_wifi.connected) {
       mqtt_network_stop();
       if (!on_ap && rounds < WIFI_NETWORK_ROUNDS) {
@@ -278,7 +321,10 @@ void app_main(void) {
                  (unsigned)WIFI_RECOVER_MS);
     }
     if (on_ap && (!last_probe ||
-                  now - last_probe >= pdMS_TO_TICKS(TCP_UPDATE_TIMEOUT_MS))) {
+                  now - last_probe >=
+                      pdMS_TO_TICKS(mqtt_credentials_present()
+                                        ? TCP_UPDATE_TIMEOUT_MS
+                                        : 10000))) {
       last_probe = now;
 
       uint8_t state[TCP_STATUS_BUFFER_SIZE];
@@ -296,6 +342,7 @@ void app_main(void) {
           char ssid[SSID_LEN_MAX + TEXT_TERMINATOR_SIZE],
               password[PSWD_LEN_MAX + TEXT_TERMINATOR_SIZE];
           if (fetch_wifi(ssid, password)) {
+            provision_mqtt_credentials();
             mqtt_network_stop();
             if (wifi_set_credentials(ssid, password) == ESP_OK && wifi_wait()) {
               err = save_credentials(

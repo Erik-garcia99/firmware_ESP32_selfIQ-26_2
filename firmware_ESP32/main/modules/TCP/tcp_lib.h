@@ -65,6 +65,10 @@ enum { TCP_STATUS_OPERATION_OFFSET, TCP_STATUS_VERSION_OFFSET,
 #define TCP_WIFI_RESPONSE_OP 0x12U
 #define TCP_STATUS_REQUEST_OP 0x41U
 #define TCP_STATUS_RESPONSE_OP 0x42U
+/* 0x21: pide credenciales MQTT/TLS enviando la MAC; la RPi responde en trozos. */
+#define TCP_MQTT_CREDS_REQUEST_OP 0x21U
+#define TCP_CRED_CHUNK_OVERHEAD 2U /* seq + total */
+#define TCP_CRED_MAX_FRAMES 64U
 #define TCP_WIFI_MIN_RESPONSE_LEN 6U
 #define TCP_WIFI_RESPONSE_FIELD_OFFSET 3U
 #define TCP_WIFI_FIELD_METADATA_BYTES 2U
@@ -164,5 +168,11 @@ void recv_task(void *params);
 
 
 int tcp_exchange(uint8_t operation, uint8_t *out, size_t cap);
+
+/* Intercambio con payload de petición y respuesta fragmentada:
+ * petición [AB CD][LEN][op][datos]; respuesta ACK 2/2 con [seq][total][trozo].
+ * Devuelve los bytes ensamblados o -1. */
+int tcp_exchange_bulk(uint8_t operation, const uint8_t *request,
+                      size_t request_len, uint8_t *out, size_t cap);
 
 #endif
