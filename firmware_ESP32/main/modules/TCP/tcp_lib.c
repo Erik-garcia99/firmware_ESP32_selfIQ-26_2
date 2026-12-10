@@ -255,53 +255,112 @@ esp_err_t send_message(void) {
 
 
 /* Bounded connect + exact reads: handles partial TCP frames, no helper tasks. */
-
-// es mas esta funcion para que funciona exactamente?
-int tcp_exchange(uint8_t operation, uint8_t *out, size_t cap) {
+static int open_setup_socket(void) {
   int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-  if (sock < 0){
+  if (sock < 0)
     return -1;
-  } 
-
   struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(RPI_PORT_SETUP)};
   inet_pton(AF_INET, RPI_IP_SETUP, &address.sin_addr);
   int flags = fcntl(sock, F_GETFL, 0);
   fcntl(sock, F_SETFL, flags | O_NONBLOCK);
   int rc = connect(sock, (struct sockaddr *)&address, sizeof(address));
-  if (rc < 0 && errno != EINPROGRESS) goto fail;
+  if (rc < 0 && errno != EINPROGRESS)
+    goto fail;
   if (rc < 0) {
     fd_set writable; FD_ZERO(&writable); FD_SET(sock, &writable);
     struct timeval timeout = {.tv_sec = TCP_SOCKET_TIMEOUT_SEC};
-    if (select(sock + 1, NULL, &writable, NULL, &timeout) <= 0) goto fail;
+    if (select(sock + 1, NULL, &writable, NULL, &timeout) <= 0)
+      goto fail;
     int error = 0; socklen_t len = sizeof(error);
-    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error) goto fail;
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error)
+      goto fail;
   }
   fcntl(sock, F_SETFL, flags);
   struct timeval timeout = {.tv_sec = TCP_SOCKET_TIMEOUT_SEC};
   setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  return sock;
+fail:
+  close(sock);
+  return -1;
+}
 
+static int send_all(int sock, const uint8_t *data, size_t len) {
+  for (size_t sent = 0; sent < len;) {
+    int n = send(sock, data + sent, len - sent, 0);
+    if (n <= 0)
+      return -1;
+    sent += (size_t)n;
+  }
+  return 0;
+}
+
+// es mas esta funcion para que funciona exactamente?
+int tcp_exchange(uint8_t operation, uint8_t *out, size_t cap) {
+  int sock = open_setup_socket();
+  if (sock < 0)
+    return -1;
   const uint8_t request[] = {TCP_HEADER_HIGH, TCP_HEADER_LOW, TCP_REQUEST_PAYLOAD_LEN, operation};
-  
-  for (size_t sent = 0; sent < sizeof(request);) {
-    int n = send(sock, request + sent, sizeof(request) - sent, 0);
-    if (n <= 0) goto fail;
-    sent += n;
-  }
+  if (send_all(sock, request, sizeof(request)) < 0)
+    goto fail;
   uint8_t prefix[TCP_PREFIX_BYTES];
-  for (size_t got = 0; got < sizeof(prefix);) {
-    int n = recv(sock, prefix + got, sizeof(prefix) - got, 0);
-    if (n <= 0) goto fail;
-    got += n;
-  }
+  if (!recv_exact(sock, prefix, sizeof(prefix)))
+    goto fail;
   if (prefix[TCP_HEADER_HIGH_OFFSET] != TCP_ACK_HIGH || prefix[TCP_HEADER_LOW_OFFSET] != TCP_ACK_LOW || prefix[TCP_LENGTH_OFFSET] == 0 || prefix[TCP_LENGTH_OFFSET] > cap) goto fail;
-  for (size_t got = 0; got < prefix[TCP_LENGTH_OFFSET];) {
-    int n = recv(sock, out + got, prefix[TCP_LENGTH_OFFSET] - got, 0);
-    if (n <= 0) goto fail;
-    got += n;
-  }
+  if (!recv_exact(sock, out, prefix[TCP_LENGTH_OFFSET]))
+    goto fail;
   close(sock);
   return prefix[TCP_LENGTH_OFFSET];
+fail:
+  close(sock);
+  return -1;
+}
+
+int tcp_exchange_bulk(uint8_t operation, const uint8_t *request,
+                      size_t request_len, uint8_t *out, size_t cap) {
+  if (!out || request_len > MAX_DATA - TCP_OPERATION_BYTES ||
+      (request_len && !request))
+    return -1;
+  int sock = open_setup_socket();
+  if (sock < 0)
+    return -1;
+  uint8_t head[TCP_FRAME_OVERHEAD] = {
+      TCP_HEADER_HIGH, TCP_HEADER_LOW,
+      (uint8_t)(TCP_OPERATION_BYTES + request_len), operation};
+  if (send_all(sock, head, sizeof(head)) < 0 ||
+      (request_len && send_all(sock, request, request_len) < 0))
+    goto fail;
+
+  size_t got = 0;
+  unsigned expected = 0, total = 0;
+  while (1) {
+    uint8_t prefix[TCP_PREFIX_BYTES], body[255];
+    if (!recv_exact(sock, prefix, sizeof(prefix)))
+      goto fail;
+    if (prefix[TCP_HEADER_HIGH_OFFSET] != TCP_ACK_HIGH ||
+        prefix[TCP_HEADER_LOW_OFFSET] != TCP_ACK_LOW ||
+        prefix[TCP_LENGTH_OFFSET] < TCP_CRED_CHUNK_OVERHEAD + 1)
+      goto fail;
+    if (!recv_exact(sock, body, prefix[TCP_LENGTH_OFFSET]))
+      goto fail;
+    if (((body[0] >> TCP_ACTION_BITS) & TCP_NIBBLE_MASK) != 2 ||
+        (body[0] & TCP_NIBBLE_MASK) != 2)
+      goto fail;
+    unsigned seq = body[1], count = body[2];
+    if (!count || count > TCP_CRED_MAX_FRAMES || seq != expected ||
+        (total && count != total))
+      goto fail;
+    total = count;
+    size_t chunk = prefix[TCP_LENGTH_OFFSET] - TCP_CRED_CHUNK_OVERHEAD - 1;
+    if (got + chunk > cap)
+      goto fail;
+    memcpy(out + got, body + 3, chunk);
+    got += chunk;
+    if (++expected == total)
+      break;
+  }
+  close(sock);
+  return (int)got;
 fail:
   close(sock);
   return -1;

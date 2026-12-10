@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -19,6 +20,7 @@
 #include "cJSON.h"
 #include "mqtt_client.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 
 #include<global.h>
 #include "modules/MQTT/mqtt_lib.h"
@@ -49,6 +51,132 @@ static bool s_reply_ready = false;
 static int s_reply_sub_id = -1;
 static volatile bool s_mqtt_connected = false;
 static TaskHandle_t s_retry_task = NULL;
+
+/* Credenciales TLS del broker local, cargadas de NVS (nunca en el código). */
+static char s_mqtt_user[MQTT_USER_MAX + 1];
+static char s_mqtt_pass[MQTT_PASS_MAX + 1];
+static char s_mqtt_ca[MQTT_CA_MAX + 1];
+static uint16_t s_mqtt_port = MQTT_DEFAULT_PORT;
+static bool s_credentials_loaded = false;
+static volatile bool s_credentials_changed = false;
+
+esp_err_t mqtt_credentials_init(void) {
+  esp_err_t err = nvs_flash_init_partition(MQTT_NVS_PARTITION);
+  if (err != ESP_OK)
+    ESP_LOGE(TAG, "NVS de credenciales (%s): %s", MQTT_NVS_PARTITION,
+             esp_err_to_name(err));
+  return err;
+}
+
+static uint32_t crc32_bytes(const uint8_t *data, size_t len) {
+  uint32_t crc = 0xffffffffU;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+  }
+  return crc ^ 0xffffffffU;
+}
+
+static esp_err_t load_mqtt_credentials(void) {
+  nvs_handle_t h;
+  if (nvs_open_from_partition(MQTT_NVS_PARTITION, MQTT_TLS_NS, NVS_READONLY, &h) != ESP_OK)
+    return ESP_ERR_NOT_FOUND;
+  size_t ul = sizeof(s_mqtt_user), pl = sizeof(s_mqtt_pass), cl = sizeof(s_mqtt_ca);
+  esp_err_t err = nvs_get_str(h, MQTT_TLS_USER_KEY, s_mqtt_user, &ul);
+  if (err == ESP_OK) err = nvs_get_str(h, MQTT_TLS_PASS_KEY, s_mqtt_pass, &pl);
+  if (err == ESP_OK) err = nvs_get_str(h, MQTT_TLS_CA_KEY, s_mqtt_ca, &cl);
+  uint16_t port = 0;
+  if (err == ESP_OK && nvs_get_u16(h, MQTT_TLS_PORT_KEY, &port) == ESP_OK && port)
+    s_mqtt_port = port;
+  nvs_close(h);
+  if (err == ESP_OK &&
+      (!s_mqtt_user[0] || !s_mqtt_ca[0] ||
+       strncmp(s_mqtt_ca, MQTT_CA_PEM_PREFIX, strlen(MQTT_CA_PEM_PREFIX)) != 0))
+    err = ESP_ERR_INVALID_STATE;
+  s_credentials_loaded = err == ESP_OK;
+  return err;
+}
+
+bool mqtt_credentials_present(void) {
+  if (!s_credentials_loaded)
+    load_mqtt_credentials();
+  return s_credentials_loaded;
+}
+
+esp_err_t mqtt_store_credentials(const uint8_t *blob, size_t len) {
+  if (!blob || len < MQTT_CRED_FIXED_BYTES || len > MQTT_CRED_BLOB_MAX)
+    return ESP_ERR_INVALID_SIZE;
+  size_t body = len - 4;
+  uint32_t saved = ((uint32_t)blob[body] << 24) | ((uint32_t)blob[body + 1] << 16) |
+                   ((uint32_t)blob[body + 2] << 8) | blob[body + 3];
+  if (crc32_bytes(blob, body) != saved)
+    return ESP_ERR_INVALID_CRC;
+  if (blob[0] != MQTT_CRED_VERSION)
+    return ESP_ERR_INVALID_VERSION;
+  uint16_t port = ((uint16_t)blob[1] << 8) | blob[2];
+  if (!port)
+    return ESP_ERR_INVALID_ARG;
+  uint64_t epoch = 0;
+  for (int i = 0; i < 8; ++i)
+    epoch = (epoch << 8) | blob[3 + i];
+
+  size_t pos = 11;
+  uint8_t ulen = blob[pos++];
+  if (!ulen || ulen > MQTT_USER_MAX || pos + ulen >= body)
+    return ESP_ERR_INVALID_SIZE;
+  const uint8_t *user = blob + pos;
+  pos += ulen;
+  uint8_t plen = blob[pos++];
+  if (plen > MQTT_PASS_MAX || pos + plen >= body)
+    return ESP_ERR_INVALID_SIZE;
+  const uint8_t *pass = blob + pos;
+  pos += plen;
+  uint16_t clen = ((uint16_t)blob[pos] << 8) | blob[pos + 1];
+  pos += 2;
+  if (!clen || clen > MQTT_CA_MAX || pos + clen != body)
+    return ESP_ERR_INVALID_SIZE;
+  const uint8_t *ca = blob + pos;
+  if (clen <= strlen(MQTT_CA_PEM_PREFIX) ||
+      memcmp(ca, MQTT_CA_PEM_PREFIX, strlen(MQTT_CA_PEM_PREFIX)) != 0)
+    return ESP_ERR_INVALID_ARG;
+
+  nvs_handle_t h;
+  esp_err_t err = nvs_open_from_partition(MQTT_NVS_PARTITION, MQTT_TLS_NS, NVS_READWRITE, &h);
+  if (err != ESP_OK)
+    return err;
+  char text[MQTT_PASS_MAX + 1];
+  memcpy(text, user, ulen); text[ulen] = 0;
+  err = nvs_set_str(h, MQTT_TLS_USER_KEY, text);
+  if (err == ESP_OK) {
+    memcpy(text, pass, plen); text[plen] = 0;
+    err = nvs_set_str(h, MQTT_TLS_PASS_KEY, text);
+  }
+  memset(text, 0, sizeof(text));
+  if (err == ESP_OK) {
+    memcpy(s_mqtt_ca, ca, clen); s_mqtt_ca[clen] = 0;
+    err = nvs_set_str(h, MQTT_TLS_CA_KEY, s_mqtt_ca);
+  }
+  if (err == ESP_OK) err = nvs_set_u16(h, MQTT_TLS_PORT_KEY, port);
+  if (err == ESP_OK) err = nvs_commit(h);
+  nvs_close(h);
+  if (err != ESP_OK)
+    return err;
+
+  memcpy(s_mqtt_user, user, ulen); s_mqtt_user[ulen] = 0;
+  memcpy(s_mqtt_pass, pass, plen); s_mqtt_pass[plen] = 0;
+  s_mqtt_port = port;
+  s_credentials_loaded = true;
+  s_credentials_changed = true;
+  /* Sin HAVE_TIME_DATE no se valida la vigencia, pero deja el reloj listo. */
+  if (epoch > 1700000000ULL) {
+    struct timeval tv = {.tv_sec = (time_t)epoch, .tv_usec = 0};
+    settimeofday(&tv, NULL);
+  }
+  ESP_LOGI(TAG, "Credenciales MQTT guardadas en NVS (usuario=%s, puerto=%u)",
+           s_mqtt_user, (unsigned)s_mqtt_port);
+  return ESP_OK;
+}
 
 #define PENDING_COUNT 16
 #define EVENT_BYTES 384
@@ -139,7 +267,7 @@ static void load_node_identity(void) {
 }
 
 static void send_registration(void) {
-  if (!s_client || !s_mqtt_connected || !s_reply_ready || s_registered)
+  if (!s_client || !s_mqtt_connected || !s_reply_ready)
     return;
   char payload[MAX_DATA];
   int len = snprintf(payload, sizeof(payload),
@@ -154,8 +282,9 @@ static void send_registration(void) {
 
 static void update_snapshot_target(void) {
   char gateway[IPV4_TEXT_SIZE] = {0};
-  if (s_uri[0] && !strncmp(s_uri, "mqtt://", 7)) {
-    const char *start = s_uri + 7;
+  const char *scheme = s_uri[0] ? strstr(s_uri, "://") : NULL;
+  if (scheme) {
+    const char *start = scheme + 3;
     const char *end = strchr(start, ':');
     size_t length = end ? (size_t)(end - start) : strlen(start);
     if (length > 0 && length < sizeof(gateway)) {
@@ -223,6 +352,26 @@ static void reset_identity(esp_mqtt_event_handle_t event) {
       xSemaphoreGive(s_pending_lock);
     }
     nvs_close(h);
+  }
+  if (err == ESP_OK) {
+    /* Una baja no puede dejar credenciales MQTT válidas (SEC-T08). */
+    nvs_handle_t mqtt_h;
+    esp_err_t mqtt_err = nvs_open_from_partition(MQTT_NVS_PARTITION, MQTT_TLS_NS, NVS_READWRITE, &mqtt_h);
+    if (mqtt_err == ESP_OK) {
+      mqtt_err = nvs_erase_all(mqtt_h);
+      if (mqtt_err == ESP_OK) mqtt_err = nvs_commit(mqtt_h);
+      nvs_close(mqtt_h);
+    } else if (mqtt_err == ESP_ERR_NVS_NOT_FOUND) {
+      mqtt_err = ESP_OK;
+    }
+    if (mqtt_err == ESP_OK) {
+      memset(s_mqtt_user, 0, sizeof(s_mqtt_user));
+      memset(s_mqtt_pass, 0, sizeof(s_mqtt_pass));
+      memset(s_mqtt_ca, 0, sizeof(s_mqtt_ca));
+      s_credentials_loaded = false;
+      s_credentials_changed = false;
+    }
+    err = mqtt_err;
   }
   char result_topic[MAX_TOPIC_LEN];
   uint8_t payload[MQTT_CONTROL_RESULT_BYTES] = {
@@ -1019,6 +1168,10 @@ esp_err_t mqtt_register_start(const char *broker_ip, uint16_t broker_port) {
              "selfiq/esp32_setup/response/%s", s_client_id);
     load_node_identity();
   }
+  if (!mqtt_credentials_present()) {
+    ESP_LOGE(TAG, "Sin credenciales MQTT en NVS; aprovisione el nodo por TCP (no se usa texto plano)");
+    return ESP_ERR_INVALID_STATE;
+  }
   if (!s_retry_task && xTaskCreate(registration_retry, "mqtt_retry", MQTT_RETRY_TASK_STACK, NULL,
                                    MQTT_RETRY_TASK_PRIORITY, &s_retry_task) != pdPASS)
     return ESP_ERR_NO_MEM;
@@ -1032,8 +1185,19 @@ esp_err_t mqtt_register_start(const char *broker_ip, uint16_t broker_port) {
                                  MQTT_CAL_TASK_PRIORITY, &s_cal_task) != pdPASS)
     return ESP_ERR_NO_MEM;
   char uri[MQTT_URI_SIZE];
-  snprintf(uri, sizeof(uri), "mqtt://%s:%u", broker_ip, (unsigned)broker_port);
+  snprintf(uri, sizeof(uri), "mqtts://%s:%u", broker_ip, (unsigned)broker_port);
   xSemaphoreTake(s_client_lock, portMAX_DELAY);
+  if (s_credentials_changed && s_client) {
+    /* Las credenciales no se pueden cambiar en caliente: recrear el cliente. */
+    if (s_running)
+      esp_mqtt_client_stop(s_client);
+    esp_mqtt_client_destroy(s_client);
+    s_client = NULL;
+    s_uri[0] = 0;
+    s_running = false;
+    s_mqtt_connected = false;
+  }
+  s_credentials_changed = false;
   if (s_running && !strcmp(uri, s_uri)) {
     xSemaphoreGive(s_client_lock);
     return ESP_OK;
@@ -1047,6 +1211,12 @@ esp_err_t mqtt_register_start(const char *broker_ip, uint16_t broker_port) {
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = uri,
         .credentials.client_id = s_client_id,
+        .credentials.username = s_mqtt_user,
+        .credentials.authentication.password = s_mqtt_pass,
+        .broker.verification.certificate = s_mqtt_ca,
+        .broker.verification.certificate_len = strlen(s_mqtt_ca) + 1,
+        /* La IP del gateway cambia por DHCP; se valida el nombre del certificado. */
+        .broker.verification.common_name = MQTT_BROKER_COMMON_NAME,
         .session.keepalive = MQTT_KEEPALIVE_SEC,
         .network.reconnect_timeout_ms = MQTT_RECONNECT_TIMEOUT_MS,
         .buffer.size = MQTT_RX_BUFFER_BYTES,

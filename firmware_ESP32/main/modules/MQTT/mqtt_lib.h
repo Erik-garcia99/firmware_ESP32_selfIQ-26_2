@@ -17,7 +17,25 @@
 #define MQTT_CONTROL_RESULT_BYTES 3U
 
 #define MDNS_QUERY_TIMEOUT_MS 2000U
-#define MQTT_DEFAULT_PORT 1883U
+#define MQTT_DEFAULT_PORT 8883U
+
+/* Credenciales TLS del nodo, en NVS aparte de la identidad. */
+#define MQTT_TLS_NS "selfiq_mqtt"
+#define MQTT_NVS_PARTITION "nvs_mqtt"
+#define MQTT_TLS_USER_KEY "user"
+#define MQTT_TLS_PASS_KEY "pass"
+#define MQTT_TLS_CA_KEY "ca"
+#define MQTT_TLS_PORT_KEY "port"
+#define MQTT_USER_MAX 64U
+#define MQTT_PASS_MAX 96U
+#define MQTT_CA_MAX 2048U
+#define MQTT_CA_PEM_PREFIX "-----BEGIN CERTIFICATE-----"
+#define MQTT_BROKER_COMMON_NAME "selfiq-gateway.local"
+#define MQTT_CRED_VERSION 1U
+#define MQTT_CRED_FIXED_BYTES (1U + 2U + 8U + 1U + 1U + 2U + 4U)
+#define MQTT_CRED_BLOB_MAX (MQTT_CRED_FIXED_BYTES + MQTT_USER_MAX + MQTT_PASS_MAX + MQTT_CA_MAX)
+#define MQTT_CRED_CHUNK_MAX (MAX_DATA - 2U)  /* seq + total */
+#define MQTT_CRED_MAX_FRAMES 64U
 
 #define MAC_BINARY_SIZE 6U
 #define MAC_TEXT_LEN 17U
@@ -73,6 +91,11 @@
 esp_err_t mqtt_register_start(const char *broker_ip, uint16_t broker_port);
 void mqtt_network_stop(void);
 bool mqtt_network_connected(void);
+/* Credenciales MQTT/TLS: sin ellas no se abre el broker (nunca texto plano). */
+esp_err_t mqtt_credentials_init(void);
+bool mqtt_credentials_present(void);
+/* Parsea el bloque de aprovisionamiento, lo guarda en NVS y marca recarga. */
+esp_err_t mqtt_store_credentials(const uint8_t *blob, size_t len);
 /* ESP_OK: accepted in bounded RAM queue, not yet durable. Caller handles errors.
  * Used by each sensor module, e.g. mqtt_queue_value("temperature", 23.5).
  * No UTC clock is invented: gateway attaches received_at. */
