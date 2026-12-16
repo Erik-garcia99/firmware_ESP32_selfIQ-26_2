@@ -22,6 +22,7 @@
 #include "global.h"
 #include "modules/vision/vision_trial.h"
 #include "modules/vision/vision_pilot.h"
+#include "modules/calibration/calibration_storage.h"
 
 static const char *TAG = "SELFIQ_CAMERA";
 static bool camera_ready = false;
@@ -289,6 +290,7 @@ const char *camera_cal_status_code(camera_cal_status_t status)
         case CAMERA_CAL_E_DESCRIPTOR: return "invalid_frame";
         case CAMERA_CAL_E_JPEG: return "capture_failed";
         case CAMERA_CAL_E_NO_MEM: return "capture_failed";
+        case CAMERA_CAL_E_STORAGE: return "nvs_error";
         default: return "capture_failed";
     }
 }
@@ -447,6 +449,7 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
         /* Referencia del motor de ocupacion, construida con el MISMO frame del
          * que se extrae el descriptor 8x8. El descriptor viaja a app/backend;
          * el blob del kernel queda en NVS y no se transmite. */
+        esp_err_t kernel_error = ESP_ERR_INVALID_ARG;
         if (request->kind == CAMERA_CAL_KIND_EMPTY) {
             cal_rect_t rect;
             if (cal_roi_to_rect(frame->width, frame->height, roi, &rect) == CAL_OK &&
@@ -455,6 +458,7 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
                     1, sizeof(*pattern), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                 lg_context_t *guard = heap_caps_calloc(
                     1, sizeof(*guard), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!pattern || !guard) kernel_error = ESP_ERR_NO_MEM;
                 if (pattern && guard &&
                     lp_init(pattern, frame->width, frame->height, rect.left,
                             rect.top, rect.right - rect.left,
@@ -468,6 +472,7 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
                         lp_finish_empty(pattern) == LP_OK && !lg_finish(guard)) {
                         size_t tiles = pattern->count + guard->count;
                         uint8_t *kernel_tiles = malloc(tiles * CAL_KERNEL_TILE_BYTES);
+                        if (!kernel_tiles) kernel_error = ESP_ERR_NO_MEM;
                         if (kernel_tiles) {
                             size_t at = 0;
                             for (uint32_t i = 0; i < pattern->count; ++i)
@@ -495,6 +500,7 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
                             ref.tiles_bytes = tiles * CAL_KERNEL_TILE_BYTES;
                             ref.full_pixels = 0U; /* se fija al capturar "lleno" */
                             esp_err_t kerr = calibration_store_save_kernel_ref(&ref);
+                            kernel_error = kerr;
                             if (kerr != ESP_OK)
                                 ESP_LOGW(TAG, "Kernel de %s no guardado: %s",
                                          request->roi_id,
@@ -519,19 +525,25 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
             memcpy(ref.roi_id, request->roi_id, sizeof(ref.roi_id));
             ref.config_version = request->config_version;
             ref.calibration_version = request->calibration_version;
-            if (calibration_store_get_kernel_ref(&ref) == ESP_OK &&
+            esp_err_t loaded = calibration_store_get_kernel_ref(&ref);
+            kernel_error = loaded == ESP_OK ? ESP_ERR_INVALID_SIZE : loaded;
+            if (loaded == ESP_OK &&
                 ref.tiles_bytes > 0U) {
                 uint8_t *tiles = malloc(ref.tiles_bytes);
+                if (!tiles) kernel_error = ESP_ERR_NO_MEM;
                 if (tiles) {
                     ref.tiles = tiles;
                     ref.tiles_capacity = ref.tiles_bytes;
-                    if (calibration_store_get_kernel_ref(&ref) == ESP_OK) {
+                    loaded = calibration_store_get_kernel_ref(&ref);
+                    if (loaded != ESP_OK) kernel_error = loaded;
+                    if (loaded == ESP_OK) {
                         lp_context_t *pattern = heap_caps_calloc(
                             1, sizeof(*pattern),
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                         lg_context_t *guard = heap_caps_calloc(
                             1, sizeof(*guard),
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                        if (!pattern || !guard) kernel_error = ESP_ERR_NO_MEM;
                         if (pattern && guard) {
                             if (lp_init(pattern, frame->width, frame->height,
                                         ref.rect[0], ref.rect[1],
@@ -560,7 +572,7 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
                                 guard->ready = 1U;
                                 pattern->samples = 1U;
                                 guard->samples = 1U;
-                                lp_result_t result;
+                                lp_result_t result = {0};
                                 esp_err_t merr = (esp_err_t)lp_measure(
                                     pattern, frame->buf, frame->len,
                                     frame->width, 0U, &result);
@@ -571,6 +583,7 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
                                         request->roi_id, request->config_version,
                                         request->calibration_version,
                                         result.occupied_pixels);
+                                    kernel_error = saved;
                                     if (saved == ESP_OK) ESP_LOGI(TAG,
                                              "Lleno de %s: %lu px ocupados",
                                              request->roi_id,
@@ -592,6 +605,22 @@ static void camera_handle_calibration(const camera_cal_request_t *request)
                 }
                 free(tiles);
             }
+        }
+
+        /* No JPEG/upload/success ACK when the reference required for occupancy
+         * was not durably stored. All allocations above have been released. */
+        if (kernel_error != ESP_OK) {
+            ESP_LOGE(TAG, "CAL_KERNEL_FAILED: roi=%s kind=%s partition=%s err=%s",
+                     request->roi_id,
+                     request->kind == CAMERA_CAL_KIND_EMPTY ? "empty" : "full",
+                     CAL_STORAGE_PARTITION, esp_err_to_name(kernel_error));
+            camera_release(frame);
+            camera_cal_report(request,
+                              kernel_error == ESP_ERR_NO_MEM
+                                  ? CAMERA_CAL_E_NO_MEM : CAMERA_CAL_E_STORAGE,
+                              CAL_FRAME_OK, CAL_OK, NULL, 0, false,
+                              esp_err_to_name(kernel_error));
+            return;
         }
 
         uint8_t *jpeg = NULL;

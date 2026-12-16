@@ -209,6 +209,16 @@ void app_main(void) {
     ESP_LOGE(TAG, "[MQTT] NVS de credenciales no disponible: %s",
              esp_err_to_name(err));
 
+  /* Migrar calibracion ANTES del prune ROI y de iniciar tareas. No borrar ni
+   * continuar con almacenamiento parcial si falta la tabla nueva de particiones. */
+  esp_err_t cal_err = calibration_store_init();
+  if (cal_err != ESP_OK) {
+    ESP_LOGE(TAG, "[CAL] almacenamiento no disponible: %s; arranque detenido",
+             esp_err_to_name(cal_err));
+    return;
+  }
+  ESP_LOGI(TAG, "[CAL] almacenamiento preparado; no hay capturas automaticas");
+
   /* ROI se carga antes de MQTT/camara para que un reinicio conserve las zonas. */
   esp_err_t roi_lock_err = roi_store_lock_init();
   if (roi_lock_err != ESP_OK) {
@@ -224,13 +234,6 @@ void app_main(void) {
       ESP_LOGE(TAG, "[ROI] NVS invalida (%s); se arranca sin zonas",
                esp_err_to_name(roi_err));
     }
-  }
-
-  esp_err_t cal_err = calibration_store_init();
-  if (cal_err != ESP_OK) {
-    ESP_LOGE(TAG, "[CAL] NVS no disponible: %s", esp_err_to_name(cal_err));
-  } else {
-    ESP_LOGI(TAG, "[CAL] almacenamiento v1 preparado; no hay capturas automáticas");
   }
 
   selfiq_log_nvs_stats();

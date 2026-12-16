@@ -90,6 +90,10 @@ const char *cal_cmd_error_code(cal_cmd_err_t err) {
     return "config_mismatch";
   case CAL_CMD_E_CONTEXT_MISMATCH:
     return "context_mismatch";
+  case CAL_CMD_E_STORAGE:
+    return "nvs_error";
+  case CAL_CMD_E_CAPTURE_FAILED:
+    return "capture_failed";
   default:
     return "invalid_request";
   }
@@ -581,6 +585,25 @@ bool cal_ack_commit(char *out, size_t out_size, const cal_cmd_t *cmd,
           "\"active_calibration_version\":%lu}",
           cmd->empty_capture_id, cmd->full_capture_id, cmd->pair_hash,
           persisted ? "true" : "false", (unsigned long)active_version);
+  return o.ok;
+}
+
+bool cal_ack_execution_error(char *out, size_t out_size, const cal_cmd_t *cmd,
+                              cal_cmd_err_t err) {
+  if (!cmd || err == CAL_CMD_OK ||
+      (cmd->action != CAL_ACTION_CAPTURE && cmd->action != CAL_ACTION_COMMIT))
+    return false;
+  out_t o;
+  out_init(&o, out, out_size);
+  out_head(&o, cmd, false, "failed");
+  out_versions(&o, cmd);
+  if (cmd->action == CAL_ACTION_CAPTURE)
+    out_fmt(&o, ",\"capture_id\":\"%s\",\"kind\":\"%s\"",
+            cmd->capture_id, cal_kind_name(cmd->kind));
+  else
+    out_fmt(&o, ",\"empty_capture_id\":\"%s\",\"full_capture_id\":\"%s\"",
+            cmd->empty_capture_id, cmd->full_capture_id);
+  out_fmt(&o, ",\"persisted\":false,\"error\":\"%s\"}", cal_cmd_error_code(err));
   return o.ok;
 }
 

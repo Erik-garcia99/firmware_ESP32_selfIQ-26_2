@@ -4,10 +4,13 @@
 #include <stdint.h>
 #include "esp_err.h"
 typedef int nvs_handle_t;
+typedef int nvs_open_mode_t;
 #define NVS_DEFAULT_PART_NAME "nvs"
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
 esp_err_t nvs_open(const char *, int, nvs_handle_t *);
+esp_err_t nvs_open_from_partition(const char *, const char *, nvs_open_mode_t,
+                                  nvs_handle_t *);
 void nvs_close(nvs_handle_t);
 esp_err_t nvs_get_blob(nvs_handle_t, const char *, void *, size_t *);
 esp_err_t nvs_set_blob(nvs_handle_t, const char *, const void *, size_t);
@@ -28,7 +31,7 @@ esp_err_t nvs_get_stats(const char *part_name, nvs_stats_t *stats);
 
 /* Enumeracion de claves: imitacion minima de la API de ESP-IDF. */
 typedef struct nvs_opaque_iterator_t *nvs_iterator_t;
-typedef enum { NVS_TYPE_ANY = 0xff } nvs_type_t;
+typedef enum { NVS_TYPE_U8 = 1, NVS_TYPE_BLOB = 0x42, NVS_TYPE_ANY = 0xff } nvs_type_t;
 typedef struct {
     char namespace_name[16];
     nvs_type_t type;

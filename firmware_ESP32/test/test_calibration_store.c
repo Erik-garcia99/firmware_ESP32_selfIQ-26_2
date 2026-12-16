@@ -7,6 +7,7 @@
 #include "nvs.h"
 #include "../main/modules/roi/roi_store.h"
 #include "calibration_store.h"
+#include "stubs/calibration_storage_stub.c"
 #ifdef CAL_CONTRACT_ACKS
 #include "calibration_cmd.h"
 #endif

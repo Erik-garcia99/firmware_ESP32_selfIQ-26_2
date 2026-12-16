@@ -6,3 +6,6 @@ nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
 factory,  app,  factory, 0x10000,  0x177000,
 nvs_mqtt, data, nvs,     0x200000, 0x10000,
+# Calibración: espacio nuevo, sin mover app, NVS legacy ni credenciales MQTT.
+# 512 KiB para referencias de hasta 8 ROI y generaciones retenidas + copy-on-write.
+nvs_cal,  data, nvs,     0x210000, 0x80000,

@@ -68,6 +68,7 @@ typedef enum {
     CAMERA_CAL_E_DESCRIPTOR,
     CAMERA_CAL_E_JPEG,
     CAMERA_CAL_E_NO_MEM,
+    CAMERA_CAL_E_STORAGE,
 } camera_cal_status_t;
 
 enum {

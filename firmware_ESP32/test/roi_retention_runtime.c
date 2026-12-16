@@ -7,6 +7,7 @@
 #include "nvs.h"
 #include "modules/roi/roi_store.h"
 #include "modules/calibration/calibration_store.h"
+#include "stubs/calibration_storage_stub.c"
 
 #define KEYS 256
 #define SPACE_ERROR 0x1105

@@ -478,6 +478,47 @@ static void test_error_acks(void) {
   CHECK(!strstr(ack, "calibration_id") && !strstr(ack, "roi_id"));
 }
 
+static void test_execution_error_acks(void) {
+  char js[CAL_CMD_MAX_BYTES], ack[CAL_ACK_JSON_SIZE];
+  cal_cmd_t cmd;
+  cal_cmd_status_t st;
+  const char *kinds[] = {"empty", "full"};
+  for (unsigned i = 0; i < 2; ++i) {
+    capture_json(js, sizeof(js), REQ, kinds[i]);
+    CHECK(parse(js, &cmd, &st) == CAL_CMD_OK);
+    CHECK(cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_STORAGE));
+    CHECK(strlen(ack) < CAL_ACK_JSON_SIZE);
+    cJSON *root = cJSON_Parse(ack);
+    CHECK(root != NULL);
+    if (root) {
+      CHECK(cJSON_IsFalse(cJSON_GetObjectItem(root, "ok")));
+      CHECK(cJSON_IsFalse(cJSON_GetObjectItem(root, "persisted")));
+      CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "status")), "failed"));
+      CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "error")), "nvs_error"));
+      CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "capture_id")), CAP));
+      CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "kind")), kinds[i]));
+      CHECK(cJSON_GetObjectItem(root, "config_version")->valueint == 7);
+      CHECK(cJSON_GetObjectItem(root, "calibration_version")->valueint == 12);
+      CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "context_hash")), H64));
+      cJSON_Delete(root);
+    }
+    printf("FAILED_COMMAND %s\nFAILED_ACK %s\n", js, ack);
+    CHECK(cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_CAPTURE_FAILED));
+    CHECK(strstr(ack, "\"error\":\"capture_failed\""));
+    CHECK(!cal_ack_execution_error(ack, 40, &cmd, CAL_CMD_E_STORAGE));
+    CHECK(!cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_OK));
+  }
+  CHECK(parse(COMMIT, &cmd, &st) == CAL_CMD_OK);
+  CHECK(cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_STORAGE));
+  CHECK(strstr(ack, "\"empty_capture_id\":\"" CAP "\""));
+  CHECK(strstr(ack, "\"full_capture_id\":\"" CAP2 "\""));
+  CHECK(strstr(ack, "\"persisted\":false"));
+  CHECK(!strstr(ack, "\"active_calibration_version\""));
+  printf("FAILED_COMMAND %s\nFAILED_ACK %s\n", COMMIT, ack);
+  CHECK(parse(CANCEL, &cmd, &st) == CAL_CMD_OK);
+  CHECK(!cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_STORAGE));
+}
+
 // /* E5.2 — contexto: captura/commit exigen config_version */
 // static cal_cmd_t mk(cal_action_t a, uint32_t cfg) {
 //   cal_cmd_t c; memset(&c, 0, sizeof c);
@@ -542,6 +583,7 @@ int main(void) {
   test_replay_semantics();
   test_acks();
   test_error_acks();
+  test_execution_error_acks();
   test_e52_context_matrix();
 
   printf("calibration_cmd: %d comprobaciones, %d fallos\n", g_run, g_fail);

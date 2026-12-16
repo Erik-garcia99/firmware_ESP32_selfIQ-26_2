@@ -1,4 +1,5 @@
 #include "calibration_store.h"
+#include "calibration_storage.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -232,8 +233,10 @@ static esp_err_t selector(nvs_handle_t handle, const char *roi_id, uint8_t *valu
 }
 
 esp_err_t calibration_store_init(void) {
+    esp_err_t err = calibration_storage_init();
+    if (err != ESP_OK) return err;
     nvs_handle_t h;
-    esp_err_t err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     nvs_close(h);
     ESP_LOGI(TAG, "NVS lista: banco doble, descriptor 8x8, version=1");
@@ -246,7 +249,7 @@ static esp_err_t get_draft(const char *roi_id, cal_store_pair_t *out, bool curre
     esp_err_t err = make_key('d', roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READONLY, &h);
+    err = calibration_storage_open(NVS_READONLY, &h);
     if (err != ESP_OK) return err;
     err = load_blob(h, key, roi_id, out);
     nvs_close(h);
@@ -265,7 +268,7 @@ static esp_err_t get_active(const char *roi_id, cal_store_pair_t *out, bool curr
     esp_err_t err = make_key('a', roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READONLY, &h);
+    err = calibration_storage_open(NVS_READONLY, &h);
     if (err != ESP_OK) return err;
     uint8_t bank;
     err = selector(h, roi_id, &bank);
@@ -301,7 +304,7 @@ static esp_err_t save_draft(const cal_store_reference_t *ref) {
     esp_err_t err = make_key('d', ref->roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = load_blob(h, key, ref->roi_id, &pair);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
@@ -412,7 +415,7 @@ static esp_err_t commit_pair(const char *roi_id, const char *calibration_id,
     err = make_key('a', roi_id, bank_key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     uint8_t old = 1U; /* Sin selector: escribir banco a (0). */
     esp_err_t sel_err = selector(h, roi_id, &old);
@@ -432,7 +435,7 @@ static esp_err_t commit_pair(const char *roi_id, const char *calibration_id,
         nvs_handle_t vh;
         cal_store_pair_t check;
         uint8_t confirmed = 0xFFU;
-        esp_err_t verr = nvs_open(CAL_STORE_NAMESPACE, NVS_READONLY, &vh);
+        esp_err_t verr = calibration_storage_open(NVS_READONLY, &vh);
         if (verr == ESP_OK) {
             if (selector(vh, roi_id, &confirmed) != ESP_OK || confirmed != next) {
                 verr = ESP_ERR_INVALID_STATE;
@@ -478,7 +481,7 @@ static esp_err_t cancel_draft(const char *roi_id, const char *calibration_id) {
     esp_err_t err = make_key('d', roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     cal_store_pair_t draft;
     /* Permitir cancelar un borrador obsoleto si version ROI cambio. */
@@ -690,7 +693,7 @@ static esp_err_t save_kernel_ref(const cal_kernel_ref_t *ref) {
     esp_err_t err = make_key('k', ref->roi_id, key);
     if (err == ESP_OK) {
         nvs_handle_t h;
-        err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+        err = calibration_storage_open(NVS_READWRITE, &h);
         if (err == ESP_OK) {
             /* Colision de clave: el blob guardado se comprueba antes de
              * sobrescribir. Un blob corrupto se reescribe (autocuracion), pero
@@ -738,7 +741,7 @@ esp_err_t calibration_store_get_kernel_ref(cal_kernel_ref_t *ref) {
     esp_err_t err = make_key('k', ref->roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READONLY, &h);
+    err = calibration_storage_open(NVS_READONLY, &h);
     if (err != ESP_OK) return err;
     uint8_t *blob = NULL;
     size_t len = 0;
@@ -784,7 +787,7 @@ static esp_err_t set_kernel_full_pixels(const char *roi_id,
     esp_err_t err = make_key('k', roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     uint8_t *blob = NULL;
     size_t len = 0;
@@ -830,7 +833,7 @@ static esp_err_t drop_kernel_ref(const char *roi_id) {
     esp_err_t err = make_key('k', roi_id, key);
     if (err != ESP_OK) return err;
     nvs_handle_t h;
-    err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = nvs_erase_key(h, key);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
@@ -846,7 +849,7 @@ static esp_err_t drop_kernel_ref(const char *roi_id) {
 esp_err_t calibration_store_migrate_legacy(const roi_blob_t *current) {
     if (!current || current->count > ROI_MAX) return ESP_ERR_INVALID_ARG;
     nvs_handle_t h;
-    esp_err_t err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+    esp_err_t err = calibration_storage_open(NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     for (unsigned i = 0; i < current->count && err == ESP_OK; ++i) {
         const char *id = current->rois[i].id;
@@ -972,7 +975,7 @@ static esp_err_t scan_namespace(cal_erase_scan_t *scan) {
     nvs_iterator_t it = NULL;
     /* nvs_entry_find NO acepta part_name NULL (devuelve ESP_ERR_INVALID_ARG),
      * a diferencia de nvs_get_stats. Hay que nombrar la particion. */
-    esp_err_t err = nvs_entry_find(NVS_DEFAULT_PART_NAME, CAL_STORE_NAMESPACE,
+    esp_err_t err = nvs_entry_find(calibration_storage_partition(), CAL_STORE_NAMESPACE,
                                    NVS_TYPE_ANY, &it);
     while (err == ESP_OK) {
         nvs_entry_info_t info;
@@ -997,7 +1000,7 @@ esp_err_t calibration_store_erase_all(cal_store_erase_report_t *report) {
     atomic_fetch_add_explicit(&s_active_revision, 1, memory_order_acq_rel);
 
     nvs_stats_t before;
-    if (nvs_get_stats(NULL, &before) == ESP_OK) {
+    if (nvs_get_stats(calibration_storage_partition(), &before) == ESP_OK) {
         report->free_entries_before = before.free_entries;
         report->available_entries_before = before.available_entries;
     }
@@ -1007,7 +1010,7 @@ esp_err_t calibration_store_erase_all(cal_store_erase_report_t *report) {
     bool scanned = err == ESP_OK;
     if (err == ESP_OK && scan.count != 0) {
         nvs_handle_t h;
-        err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+        err = calibration_storage_open(NVS_READWRITE, &h);
         if (err == ESP_OK) {
             /* Solo el namespace del handle, nunca la particion NVS.
              * La API del SDK borra sus items sin depender de buscar cada clave. */
@@ -1031,7 +1034,7 @@ esp_err_t calibration_store_erase_all(cal_store_erase_report_t *report) {
     }
 
     nvs_stats_t after;
-    if (nvs_get_stats(NULL, &after) == ESP_OK) {
+    if (nvs_get_stats(calibration_storage_partition(), &after) == ESP_OK) {
         report->free_entries_after = after.free_entries;
         report->available_entries_after = after.available_entries;
     }

@@ -43,7 +43,8 @@ typedef struct {
     uint8_t full_descriptor[CAL_STORE_DESCRIPTOR_BYTES];
 } cal_store_pair_t;
 
-/* Requiere nvs_flash_init() previo. No modifica registros ni elimina NVS. */
+/* Inicializa nvs_cal y migra selfiq_cal legacy sin borrar el origen.
+ * Requiere nvs_flash_init() previo; ejecutar antes de cargar ROI/iniciar tareas. */
 esp_err_t calibration_store_init(void);
 /* Serializa todos los escritores de calibracion y la rotacion ROI.
  * No bloquea: ESP_ERR_INVALID_STATE si otra operacion sigue en curso.

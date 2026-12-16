@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "nvs.h"
 #include "modules/calibration/calibration_store.h"
+#include "modules/calibration/calibration_storage.h"
 
 #define HISTORY_KEY "history"
 #define HISTORY_MAGIC 0x32484951U
@@ -93,7 +94,7 @@ static esp_err_t collect(const roi_blob_t *current, const history_t *history,
                          bool keep_legacy, char keys[][16], size_t *count) {
     *count = 0;
     nvs_iterator_t it = NULL;
-    esp_err_t err = nvs_entry_find(NVS_DEFAULT_PART_NAME, CAL_STORE_NAMESPACE,
+    esp_err_t err = nvs_entry_find(calibration_storage_partition(), CAL_STORE_NAMESPACE,
                                    NVS_TYPE_ANY, &it);
     while (err == ESP_OK) {
         nvs_entry_info_t info;
@@ -141,7 +142,7 @@ esp_err_t roi_history_prune(const roi_blob_t *current) {
         err = collect(current, &history, phase == 0, keys, &count);
         if (err != ESP_OK) return err;
         nvs_handle_t h;
-        err = nvs_open(CAL_STORE_NAMESPACE, NVS_READWRITE, &h);
+        err = calibration_storage_open(NVS_READWRITE, &h);
         if (err != ESP_OK) return err;
         for (size_t i = 0; i < count && err == ESP_OK; ++i) {
             err = nvs_erase_key(h, keys[i]);

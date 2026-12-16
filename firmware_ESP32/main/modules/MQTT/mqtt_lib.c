@@ -497,7 +497,8 @@ static void handle_roi_set(const cJSON *root) {
            (unsigned)count);
   esp_err_t err = roi_store_save(rois, count, version);
   if (err != ESP_OK) {
-    ESP_LOGE(TAG, "ROI set sin guardar: req=%s error=nvs_error", req_id);
+    ESP_LOGE(TAG, "ROI set sin guardar: req=%s error=nvs_error detail=%s (0x%x)",
+             req_id, esp_err_to_name(err), (unsigned)err);
     roi_send_ack(req_id, false, 0, 0, "nvs_error");
     return;
   }
@@ -551,15 +552,25 @@ static void cal_reply_error(const cal_cmd_t *cmd, cal_cmd_err_t err) {
 
 /* E5.4: persiste el borrador en NVS y, solo si la escritura se verificó,
  * emite el ACK `cal_result` con status=stored y persisted=true. Un fallo de
- * NVS no genera ACK falso: el backend resuelve por timeout/`unknown`. */
+ * NVS devuelve ACK failed correlacionable, nunca persisted=true. */
 static void cal_result_handler(const camera_cal_result_t *result) {
+  /* Exclusive to this synchronous camera callback, not the MQTT worker. */
+  static cal_cmd_t cmd;
+  static char ack[CAL_ACK_JSON_SIZE];
   if (!result) return;
   if (result->status != CAMERA_CAL_OK) {
     ESP_LOGW(TAG, "[CAL] captura rechazada: capture=%s code=%s detail=%s",
              result->request.capture_id,
              camera_cal_status_code(result->status),
              result->detail ? result->detail : "?");
-    if (s_has_pending_cal_cmd) s_has_pending_cal_cmd = false;
+    if (s_has_pending_cal_cmd) {
+      cmd = s_pending_cal_cmd;
+      s_has_pending_cal_cmd = false;
+      cal_cmd_err_t error = result->status == CAMERA_CAL_E_STORAGE
+                               ? CAL_CMD_E_STORAGE : CAL_CMD_E_CAPTURE_FAILED;
+      if (cal_ack_execution_error(ack, sizeof(ack), &cmd, error))
+        mqtt_publish_ack_json(ack);
+    }
     return;
   }
 
@@ -580,8 +591,6 @@ static void cal_result_handler(const camera_cal_result_t *result) {
   /* Callback sincrono y no reentrante de la unica tarea de camara. Estos
    * buffers NO se comparten con cal_worker ni con el hilo de eventos MQTT:
    * mantener la copia estable sin cargar su stack antes de entrar a NVS. */
-  static cal_cmd_t cmd;
-  static char ack[CAL_ACK_JSON_SIZE];
   cmd = s_pending_cal_cmd;
 
   /* Decodificar el descriptor serializado a la forma esperada por el store. */
@@ -590,6 +599,8 @@ static void cal_result_handler(const camera_cal_result_t *result) {
   if (cal_descriptor_decode(result->descriptor, result->descriptor_len,
                             &descriptor) != CAL_OK) {
     ESP_LOGE(TAG, "[CAL] descriptor inválido; no se persiste");
+    if (cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_CAPTURE_FAILED))
+      mqtt_publish_ack_json(ack);
     s_has_pending_cal_cmd = false;
     return;
   }
@@ -609,6 +620,8 @@ static void cal_result_handler(const camera_cal_result_t *result) {
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "[CAL] NVS no guardó el borrador: %s",
              esp_err_to_name(err));
+    if (cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_STORAGE))
+      mqtt_publish_ack_json(ack);
     s_has_pending_cal_cmd = false;
     return;
   }
@@ -732,12 +745,27 @@ static void cal_worker(void *arg) {
     }
 
     if (cmd.action == CAL_ACTION_COMMIT) {
+      /* A descriptor pair is not enough for production occupancy. Reject old
+       * incomplete sessions too, including those captured before this fix. */
+      cal_kernel_ref_t kernel = {0};
+      memcpy(kernel.roi_id, cmd.roi_id, sizeof(kernel.roi_id));
+      kernel.config_version = cmd.config_version;
+      kernel.calibration_version = cmd.calibration_version;
+      esp_err_t kernel_err = calibration_store_get_kernel_ref(&kernel);
+      if (kernel_err != ESP_OK || kernel.full_pixels == 0) {
+        ESP_LOGE(TAG, "[CAL] commit sin kernel completo: %s full=%lu",
+                 esp_err_to_name(kernel_err), (unsigned long)kernel.full_pixels);
+        if (cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_STORAGE))
+          mqtt_publish_ack_json(ack);
+        continue;
+      }
       esp_err_t err = calibration_store_commit(
           cmd.roi_id, cmd.calibration_id, cmd.empty_capture_id,
           cmd.full_capture_id);
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "[CAL] commit rechazado: %s", esp_err_to_name(err));
-        cal_reply_error(&cmd, CAL_CMD_E_INVALID_REQUEST);
+        if (cal_ack_execution_error(ack, sizeof(ack), &cmd, CAL_CMD_E_STORAGE))
+          mqtt_publish_ack_json(ack);
         continue;
       }
       if (cal_ack_commit(ack, sizeof(ack), &cmd, cmd.calibration_version,

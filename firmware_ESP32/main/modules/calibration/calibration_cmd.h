@@ -62,6 +62,8 @@ typedef enum {
   CAL_CMD_E_ROI_NOT_FOUND,
   CAL_CMD_E_CONFIG_MISMATCH,
   CAL_CMD_E_CONTEXT_MISMATCH,
+  CAL_CMD_E_STORAGE,
+  CAL_CMD_E_CAPTURE_FAILED,
 } cal_cmd_err_t;
 
 typedef struct {
@@ -185,6 +187,10 @@ bool cal_ack_status(char *out, size_t out_size, const cal_cmd_t *cmd,
  * identidad que se pudo extraer (puede faltar calibration_id/roi_id). */
 bool cal_ack_error(char *out, size_t out_size, const cal_cmd_status_t *status,
                    cal_cmd_err_t err);
+/* Runtime capture/commit failure with FULL command identity. Unlike parse
+ * errors, this is consumable by the strict gateway/backend ACK validator. */
+bool cal_ack_execution_error(char *out, size_t out_size, const cal_cmd_t *cmd,
+                              cal_cmd_err_t err);
 
 /* Huella FNV-1a/32 de los campos semánticos (ver cal_cmd_t). */
 uint32_t cal_cmd_fingerprint(const cal_cmd_t *cmd);
